@@ -1,0 +1,22 @@
+# Build outputs
+*.exe
+*.dll
+*.pdb
+target/
+# Player-supplied data: never commit
+GAME/
+saves/
+Info/*.jpg
+RetroX68K.ini
+engines/roms/
+engines/*.exe
+engines/*.dll
+*.hdf
+*.d88
+*.dim
+*.xdf
+*.zip
+*.7z
+*.iso
+*.cue
+work/

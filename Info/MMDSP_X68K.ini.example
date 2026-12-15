@@ -1,0 +1,25 @@
+; Info\MMDSP_X68K.ini.example — HostDir 固定目錄掛載範例（MDX 音樂庫 / MMDSP）
+; 啟用方式：把本檔改名為 Info\MMDSP_X68K.ini（拿掉 .example），
+; 在 GAME\MMDSP_X68K\ 放你的開機盤（Human68k 系統 + MMDSP），
+; 並把下面 HostDir 改成你的固定音樂目錄。更新包不會覆蓋你的 .ini。
+;
+; ⚠️ HostDir 生效時機型強制 SUPER（SCSI），開機盤 HDD1 必須是
+;    SCSI 格式 .hdf（512-byte sector）或 Human68k 系統軟碟；
+;    SASI 格式開機 HDF（10/20/40MB 固定大小）在 SUPER 下開不了。
+;    音樂庫會同步成 saves\MMDSP_X68K\hostdir.hdf 掛 HDD2 資料盤，
+;    原目錄不直接掛載。詳見 MDX_HOSTDIR.md。
+Title=MMDSP MDX 音樂庫
+Machine=super
+Disks=none
+; 開機盤：GAME\MMDSP_X68K\ 內的 .hdf 自動掃描掛 HDD1；
+; Hdd=檔名.hdf 僅作優先指定，非必要。
+;Hdd=MMDSP.hdf
+; 固定目錄（改成你的路徑）與模式：readonly 預設保護音樂庫，
+; readwrite 結束後只寫回 guest 變更檔並先備份 .bak-日期。
+HostDir=D:\MDX
+HostDirMode=readonly
+MidiMode=external
+MidiDevice=USB MIDI
+Description=MMDSP 播放 HostDir 固定目錄的 MDX 音樂庫（同步成 HDD2 SCSI 資料盤，機型強制 SUPER；開機盤須 SCSI 格式或系統軟碟）。實機待驗。
+DescriptionEn=MMDSP plays the MDX library from a fixed HostDir folder (synced to an HDD2 SCSI data disk, machine forced to SUPER; boot disk must be SCSI-format or a system floppy). Real-machine check pending.
+DescriptionJa=MMDSPで固定フォルダHostDirのMDXライブラリを再生（HDD2 SCSIデータディスクへ同期、機種はSUPER固定。起動ディスクはSCSI形式かシステムFD）。実機確認待ち。

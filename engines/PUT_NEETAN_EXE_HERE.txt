@@ -1,0 +1,5 @@
+外部引擎 neetan.exe 放這裡（由主線 neetan fork 建置，BSD-3）。
+啟動器以 --settings engines\neetan.conf --machine <機型>
+--midi external --midi-device <子字串> 啟動它，媒體用
+--fdd1/--fdd2（可重複註冊換片清單）與 --hdd1/--hdd2 明確掛載，
+不再用 positional 磁碟參數。

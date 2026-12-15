@@ -1,0 +1,196 @@
+//! A fake machine and a session over it for the session tests.
+
+use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
+
+use common::{FlushError, JoystickState, LineDoubling, Machine, MediaBacking, MediaImage};
+
+use super::Session;
+use crate::{
+    config::{ScalingMode, test_support::first_model_config},
+    input::{KeyOverrides, KeyboardForwardingState},
+};
+
+/// The calls a fake machine records.
+pub(super) type CallLog = Rc<RefCell<Vec<&'static str>>>;
+
+/// A machine that records its flushes, its media changes and its line
+/// doubling and panics on request.
+pub(super) struct FakeMachine {
+    /// The recorded calls.
+    pub(super) log: CallLog,
+    /// The frame of the machine.
+    pub(super) framebuffer: Vec<u8>,
+    /// Whether flushing the floppy disks panics.
+    pub(super) panic_on_floppy_flush: bool,
+    /// Whether reading the frame panics.
+    pub(super) panic_on_framebuffer: bool,
+    /// The error of the flush of the hard disks.
+    pub(super) hard_disk_flush_error: Option<&'static str>,
+    /// The error of the flush of the floppy disks.
+    pub(super) floppy_flush_error: Option<&'static str>,
+}
+
+impl Machine for FakeMachine {
+    fn cpu_clock_hz(&self) -> f64 {
+        8_000_000.0
+    }
+
+    fn run_for(&mut self, budget: u64) -> u64 {
+        budget
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        false
+    }
+
+    fn display_framebuffer(&self) -> &[u8] {
+        assert!(!self.panic_on_framebuffer, "the frame is unreadable");
+        &self.framebuffer
+    }
+
+    fn display_dimensions(&self) -> (u32, u32) {
+        (2, 1)
+    }
+
+    fn push_keyboard_scancode(&mut self, _code: u8) {}
+
+    fn generate_audio_samples(&mut self, _volume: f32, _output: &mut [f32]) -> usize {
+        0
+    }
+
+    fn insert_floppy(
+        &mut self,
+        _drive: usize,
+        _image: MediaImage<'_>,
+        _backing: MediaBacking,
+    ) -> Result<String, String> {
+        Err("no floppy drive".to_owned())
+    }
+
+    fn insert_floppy_from_path(&mut self, drive: usize, _path: &Path) -> Result<String, String> {
+        self.log.borrow_mut().push(match drive {
+            0 => "insert floppy 0",
+            1 => "insert floppy 1",
+            _ => "insert floppy of another drive",
+        });
+        Ok(String::new())
+    }
+
+    fn eject_floppy(&mut self, drive: usize) {
+        self.log.borrow_mut().push(match drive {
+            0 => "eject floppy 0",
+            1 => "eject floppy 1",
+            _ => "eject floppy of another drive",
+        });
+    }
+
+    fn insert_cdrom(&mut self, _path: &Path) -> Result<String, String> {
+        self.log.borrow_mut().push("insert cdrom");
+        Ok(String::new())
+    }
+
+    fn eject_cdrom(&mut self) {
+        self.log.borrow_mut().push("eject cdrom");
+    }
+
+    fn flush_floppies(&mut self) -> Result<(), FlushError> {
+        self.log.borrow_mut().push("floppies");
+        assert!(!self.panic_on_floppy_flush, "the floppy image is gone");
+        match self.floppy_flush_error {
+            Some(message) => Err(FlushError::new(message)),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_hdds(&mut self) -> Result<(), FlushError> {
+        self.log.borrow_mut().push("hard disks");
+        match self.hard_disk_flush_error {
+            Some(message) => Err(FlushError::new(message)),
+            None => Ok(()),
+        }
+    }
+
+    fn flush_cartridges(&mut self) -> Result<(), FlushError> {
+        self.log.borrow_mut().push("cartridges");
+        Ok(())
+    }
+
+    fn flush_printer(&mut self) -> Result<(), FlushError> {
+        self.log.borrow_mut().push("printer");
+        Ok(())
+    }
+
+    fn set_line_doubling(&mut self, line_doubling: LineDoubling) {
+        self.log.borrow_mut().push(match line_doubling {
+            LineDoubling::Auto => "line doubling auto",
+            LineDoubling::On => "line doubling on",
+            LineDoubling::Off => "line doubling off",
+        });
+    }
+}
+
+/// A session over `machine` without media.
+pub(super) fn session_with(machine: FakeMachine) -> Session {
+    let config = first_model_config();
+    Session {
+        machine: Box::new(machine),
+        runtime_snapshot: None,
+        cpu_hz: 8_000_000.0,
+        cycle_overshoot: 0,
+        pad_mouse_left: false,
+        pad_mouse_right: false,
+        flight_axis_x: 0,
+        flight_axis_y: 0,
+        last_stick_mouse_tick: std::time::Instant::now(),
+        mouse_dx: 0.0,
+        mouse_dy: 0.0,
+        mouse_left: false,
+        mouse_right: false,
+        mouse_middle: false,
+        mouse_captured: false,
+        mouse_capture_released_by_user: false,
+        gamepad_buttons: [JoystickState::default(); 2],
+        gamepad_axis_x: [0, 0],
+        gamepad_axis_y: [0, 0],
+        keyboard_joystick: JoystickState::default(),
+        key_overrides: KeyOverrides::new(),
+        keyboard_forwarding_state: KeyboardForwardingState::new(),
+        fdd1_entries: Vec::new(),
+        fdd1_index: None,
+        fdd2_entries: Vec::new(),
+        fdd2_index: None,
+        cdrom_entries: Vec::new(),
+        cdrom_index: None,
+        overlay: None,
+        virtual_keyboard: super::virtual_keyboard::VirtualKeyboard::new(false),
+        crt_enabled: false,
+        composite_phase: 0,
+        scaling: ScalingMode::Nearest,
+        fast_forward: false,
+        boot_warp_armed: false,
+        tab_fast_forward: false,
+        boot_warping: false,
+        boot_warp_deadline: Instant::now(),
+        boot_warp_black_streak: 0,
+        boot_warp_picture_streak: 0,
+        last_emulation_tick: Instant::now(),
+        exit: None,
+        media_flushed: false,
+        earlier_flush_errors: Vec::new(),
+        ipc: None,
+        boot_slot: "none",
+        config,
+    }
+}
+
+/// A fake machine that records into `log`.
+pub(super) fn fake_machine(log: &CallLog) -> FakeMachine {
+    FakeMachine {
+        log: Rc::clone(log),
+        framebuffer: vec![0; 8],
+        panic_on_floppy_flush: false,
+        panic_on_framebuffer: false,
+        hard_disk_flush_error: None,
+        floppy_flush_error: None,
+    }
+}
