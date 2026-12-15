@@ -88,13 +88,19 @@ float4 fs_main(FullscreenVertex input) : SV_Target {
         || uniforms.scale_mode == SCALE_MODE_CRT_COMPOSITE;
     let centered = region_uv * 2.0 - 1.0;
 
-    // Barrel curvature: the picture bulges like a CRT face and the corners
-    // fall outside the tube (black). 30% is the Retro default.
+    // Barrel curvature: the picture bulges like a CRT face. 30% is the
+    // Retro default. The curved coordinates are scaled back by 1/(1+k)
+    // so the picture edges stay inside the tube: without the
+    // compensation the top and bottom rows near the corners map
+    // outside [0, 1] and are deleted (Chang, 2026-12-15: 1UP / HIGH
+    // SCORE cut off at the top in windowed mode). The compensation is
+    // symmetric, so the bottom edge is preserved exactly like the top;
+    // only the corners keep the black tube falloff.
     if (is_crt && crt_curve > 0.0) {
         let k = crt_curve * 0.10;
         let curved = float2(
             centered.x * (1.0 + k * centered.y * centered.y),
-            centered.y * (1.0 + k * centered.x * centered.x));
+            centered.y * (1.0 + k * centered.x * centered.x)) / (1.0 + k);
         region_uv = curved * 0.5 + 0.5;
         if (any(region_uv < float2(0.0)) || any(region_uv > float2(1.0))) {
             return float4(0.0, 0.0, 0.0, 1.0);

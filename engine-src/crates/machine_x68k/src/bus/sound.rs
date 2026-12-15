@@ -96,6 +96,19 @@ impl<T: TraceSink> X68kBus<T> {
         self.retime_adpcm_byte_event(old_period);
     }
 
+    /// Whether a built-in MIDI synth (MT-32 / SC-55) is installed.
+    fn midi_synth_present(&self) -> bool {
+        #[cfg(feature = "mt32")]
+        if self.mt32.is_some() {
+            return true;
+        }
+        #[cfg(feature = "sc55")]
+        if self.sc55.is_some() {
+            return true;
+        }
+        false
+    }
+
     /// Generates one frame of mixed motherboard audio into `output`
     /// (interleaved stereo), returning the number of samples written.
     pub fn generate_audio_samples(&mut self, volume: f32, output: &mut [f32]) -> usize {
@@ -121,11 +134,12 @@ impl<T: TraceSink> X68kBus<T> {
                     Some(chip) => chip.flush_midi_into(&mut buffer),
                     None => 0,
                 };
+                self.note_midi_bytes(&buffer[..length]);
                 if length < buffer.len() {
                     break;
                 }
             }
-        } else if let Some(sink) = self.external_midi.as_mut() {
+        } else if self.external_midi.is_some() {
             let mut buffer = [0u8; 4096];
             loop {
                 let length = match self.midi_card.as_mut() {
@@ -135,7 +149,10 @@ impl<T: TraceSink> X68kBus<T> {
                 if length == 0 {
                     break;
                 }
-                sink.feed(&buffer[..length]);
+                self.note_midi_bytes(&buffer[..length]);
+                if let Some(sink) = self.external_midi.as_mut() {
+                    sink.feed(&buffer[..length]);
+                }
                 if length < buffer.len() {
                     break;
                 }
@@ -143,55 +160,72 @@ impl<T: TraceSink> X68kBus<T> {
         }
         let panic = std::mem::take(&mut self.midi_panic_pending);
         let muted = self.midi_muted;
+        // Built-in synth path: drain and note the bytes first (the
+        // note-on detector must see MT-32/SC-55 music too, or boot
+        // warp would start over a playing title theme), then serve
+        // the exchange from the drained bytes.
+        let mut synth_bytes: Vec<u8> = Vec::new();
+        if !muted && !panic && self.external_midi.is_none() && self.midi_synth_present() {
+            let mut buffer = [0u8; 4096];
+            loop {
+                let length = match self.midi_card.as_mut() {
+                    Some(chip) => chip.flush_midi_into(&mut buffer),
+                    None => 0,
+                };
+                if length == 0 {
+                    break;
+                }
+                self.note_midi_bytes(&buffer[..length]);
+                synth_bytes.extend_from_slice(&buffer[..length]);
+                if length < buffer.len() {
+                    break;
+                }
+            }
+        }
+        let synth_pos = std::cell::Cell::new(0usize);
+        let mut serve_synth = |buffer: &mut [u8]| -> usize {
+            if muted {
+                return 0;
+            }
+            if panic {
+                return fill_midi_panic(buffer);
+            }
+            let pos = synth_pos.get();
+            let count = (synth_bytes.len() - pos).min(buffer.len());
+            buffer[..count].copy_from_slice(&synth_bytes[pos..pos + count]);
+            synth_pos.set(pos + count);
+            count
+        };
         #[cfg(feature = "mt32")]
         if let Some(ref mut mt32) = self.mt32 {
-            mt32.exchange(volume, output, |buffer| {
-                fill_midi_exchange(&mut self.midi_card, buffer, muted, panic)
-            });
+            mt32.exchange(volume, output, &mut serve_synth);
         }
         #[cfg(feature = "sc55")]
         if let Some(ref mut sc55) = self.sc55 {
-            sc55.exchange(volume, output, |buffer| {
-                fill_midi_exchange(&mut self.midi_card, buffer, muted, panic)
-            });
+            sc55.exchange(volume, output, &mut serve_synth);
         }
         #[cfg(not(any(feature = "mt32", feature = "sc55")))]
-        let _ = (panic, muted);
+        let _ = (panic, muted, &mut serve_synth);
         output.len() & !1
     }
 }
 
-/// Fills one built-in synth exchange: nothing while muted, an
-/// all-notes-off panic right after unmuting, else the YM3802 bytes.
-#[cfg(any(feature = "mt32", feature = "sc55"))]
-fn fill_midi_exchange(
-    chip: &mut Option<device::ym3802::Ym3802>,
-    buffer: &mut [u8],
-    muted: bool,
-    panic: bool,
-) -> usize {
-    if muted {
-        return 0;
-    }
-    if panic {
-        let mut n = 0;
-        for channel in 0..16u8 {
-            for cc in [64u8, 120, 123, 121] {
-                if n + 3 > buffer.len() {
-                    return n;
-                }
-                buffer[n] = 0xB0 | channel;
-                buffer[n + 1] = cc;
-                buffer[n + 2] = 0;
-                n += 3;
+/// Fills one built-in synth exchange with an all-notes-off panic
+/// (queued right after unmuting, so no note hangs from the mute).
+fn fill_midi_panic(buffer: &mut [u8]) -> usize {
+    let mut n = 0;
+    for channel in 0..16u8 {
+        for cc in [64u8, 120, 123, 121] {
+            if n + 3 > buffer.len() {
+                return n;
             }
+            buffer[n] = 0xB0 | channel;
+            buffer[n + 1] = cc;
+            buffer[n + 2] = 0;
+            n += 3;
         }
-        return n;
     }
-    match chip.as_mut() {
-        Some(chip) => chip.flush_midi_into(buffer),
-        None => 0,
-    }
+    n
 }
 
 #[cfg(test)]

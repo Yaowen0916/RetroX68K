@@ -2102,6 +2102,30 @@ pub struct StartupCapabilities {
     pub mouse: bool,
 }
 
+/// Why a floppy drive asks the host for the player's attention: the
+/// guest is very likely waiting for another disk (RetroX68K disk-swap
+/// window). The host pops the swap surface up; it never swaps alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloppyAttentionReason {
+    /// Guest software ejected a disk that was inserted.
+    GuestEject,
+    /// Repeated data commands against an empty slot (NOT READY).
+    NotReady,
+    /// Repeated missing-address-mark errors for one sector address:
+    /// the inserted disk is probably not the one the guest wants.
+    MissingAddressMark,
+}
+
+/// One floppy-attention event from a machine (see
+/// [`Machine::take_floppy_attention`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloppyAttention {
+    /// The drive (0-based) that needs another disk.
+    pub drive: usize,
+    /// Why the drive needs attention.
+    pub reason: FloppyAttentionReason,
+}
+
 /// The failed write back of one or more media to their host files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlushError {
@@ -2337,6 +2361,36 @@ pub trait Machine {
 
     /// Ejects the floppy disk from the specified drive, flushing any dirty data first.
     fn eject_floppy(&mut self, drive: usize);
+
+    /// Takes a pending floppy-attention event, if the guest appears to
+    /// be waiting for another disk in some drive. The default machine
+    /// never asks. Hosts poll this once per frame and pop the disk-swap
+    /// surface up (auto-pausing); the swap itself stays the player's.
+    fn take_floppy_attention(&mut self) -> Option<FloppyAttention> {
+        None
+    }
+
+    /// Resets the floppy-attention detector (counts and cooldown), so
+    /// it re-arms from scratch. The host calls this when a boot warp
+    /// ends: errors the guest retried through at warp rate must not
+    /// count, and a still-waiting guest re-triggers at normal speed.
+    fn reset_floppy_attention(&mut self) {}
+
+    /// Takes whether a MIDI note-on (velocity > 0) was transmitted
+    /// since the last call. Boot warp polls this and stops the moment
+    /// music starts, so a title theme is never warped through muted.
+    /// The default machine reports none.
+    fn take_midi_note_on(&mut self) -> bool {
+        false
+    }
+
+    /// A monotonically increasing count of disk transfers (floppy or
+    /// hard disk). Boot warp uses it to tell a static loading screen
+    /// (disk active: keep warping) from a static prompt waiting for a
+    /// key (disk idle: stop). The default machine reports none.
+    fn disk_activity_count(&self) -> u64 {
+        0
+    }
 
     /// Inserts a cassette tape image into the machine's cassette deck.
     /// Reads the file, parses it by format, and loads it. Returns a description

@@ -181,7 +181,9 @@ impl GraphicsEngine for LegacySdlBackend {
             }
             let aspect_ratio = self.aspect_mode.display_aspect_ratio(width, height);
 
-            let expected_bytes = (width * height * 4) as usize;
+            let stride = instructions.stride.max(width);
+            let start = (instructions.offset_y * stride + instructions.offset_x) as usize * 4;
+            let expected_bytes = start + ((height - 1) * stride + width) as usize * 4;
             if instructions.framebuffer.len() < expected_bytes {
                 return Ok(true);
             }
@@ -196,8 +198,8 @@ impl GraphicsEngine for LegacySdlBackend {
                 .texture
                 .update(
                     Some(update_rect),
-                    &instructions.framebuffer[..expected_bytes],
-                    width * 4,
+                    &instructions.framebuffer[start..expected_bytes],
+                    stride * 4,
                 )
                 .context("SDL_UpdateTexture failed")?;
 

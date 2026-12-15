@@ -30,17 +30,85 @@ fn next_line_doubling(line_doubling: LineDoubling) -> LineDoubling {
     }
 }
 
+/// Crops symmetric pure-black border columns and rows from a frame,
+/// returning `(offset_x, offset_y, width, height)` of the active
+/// picture. Conservative on purpose, so ordinary scenes never jump:
+/// a border counts only when both sides are pure black for the whole
+/// frame, near-equal (within 2 px), at least 4 px and at most an
+/// eighth of the frame on each side, and the remaining picture is not
+/// itself all black. Content touching an edge (1UP / HIGH SCORE at
+/// the very top) keeps that axis uncropped, so nothing is cut off.
+fn black_border_crop(frame: &[u8], width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let full = (0, 0, width, height);
+    if width < 64 || height < 64 || frame.len() < (width * height * 4) as usize {
+        return full;
+    }
+    let black = |x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        frame[i] == 0 && frame[i + 1] == 0 && frame[i + 2] == 0
+    };
+    let column_black = |x: u32| (0..height).all(|y| black(x, y));
+    let row_black = |y: u32| (0..width).all(|x| black(x, y));
+    let left = (0..width).take_while(|&x| column_black(x)).count() as u32;
+    let right = (0..width)
+        .take_while(|&i| column_black(width - 1 - i))
+        .count() as u32;
+    let top = (0..height).take_while(|&y| row_black(y)).count() as u32;
+    let bottom = (0..height)
+        .take_while(|&i| row_black(height - 1 - i))
+        .count() as u32;
+    let symmetric = |a: u32, b: u32, limit: u32| {
+        a >= 4 && b >= 4 && a <= limit && b <= limit && a.abs_diff(b) <= 2
+    };
+    let (crop_x, crop_w) = if symmetric(left, right, width / 8) {
+        let side = left.min(right);
+        (side, width - 2 * side)
+    } else {
+        (0, width)
+    };
+    let (crop_y, crop_h) = if symmetric(top, bottom, height / 8) {
+        let side = top.min(bottom);
+        (side, height - 2 * side)
+    } else {
+        (0, height)
+    };
+    if crop_x == 0 && crop_y == 0 {
+        return full;
+    }
+    // Never crop an all-black (or near-empty) frame: a fade or a
+    // loading screen must keep the full geometry.
+    let any_content = (crop_y..crop_y + crop_h)
+        .step_by(4)
+        .any(|y| (crop_x..crop_x + crop_w).step_by(4).any(|x| !black(x, y)));
+    if any_content {
+        (crop_x, crop_y, crop_w, crop_h)
+    } else {
+        full
+    }
+}
+
 impl Session {
     /// The frame of the machine for the graphics engine, or the message of a
     /// panic while reading it.
     pub(crate) fn render_instructions(&self) -> Result<RenderInstructions<'_>, String> {
         let machine = self.machine.as_ref();
-        let (width, height) = catch_panic(|| machine.display_dimensions())?;
+        let (frame_width, frame_height) = catch_panic(|| machine.display_dimensions())?;
         let framebuffer = catch_panic(|| machine.display_framebuffer())?;
+        // RetroX68K (Chang, 2026-12-15): the window is already 4:3, so
+        // black border columns/rows inside the frame (an arcade port
+        // drawing a narrower active picture centered in its CRTC
+        // geometry, e.g. Detana TwinBee) must not leave black bars
+        // inside the window. Crop symmetric pure-black borders and let
+        // the present layer fill the whole 4:3 client area.
+        let (offset_x, offset_y, width, height) =
+            black_border_crop(framebuffer, frame_width, frame_height);
         Ok(RenderInstructions {
             framebuffer,
             width,
             height,
+            stride: frame_width,
+            offset_x,
+            offset_y,
             crt: self.crt_enabled,
             crt_params: CrtParams {
                 scan: self.config.crt_scan,
@@ -92,7 +160,7 @@ mod tests {
     use common::LineDoubling;
     use machine_factory::config::settings::{Families, compiled_model_names};
 
-    use super::{next_line_doubling, reads_line_doubling};
+    use super::{black_border_crop, next_line_doubling, reads_line_doubling};
     use crate::{
         config::EmulatorConfig,
         session::test_support::{CallLog, FakeMachine, fake_machine, session_with},
@@ -157,5 +225,50 @@ mod tests {
             broken.render_instructions().err(),
             Some("the frame is unreadable".to_owned())
         );
+    }
+
+    fn frame_with_borders(
+        width: u32,
+        height: u32,
+        left: u32,
+        right: u32,
+        top: u32,
+        bottom: u32,
+    ) -> Vec<u8> {
+        let mut frame = vec![0u8; (width * height * 4) as usize];
+        for y in top..height - bottom {
+            for x in left..width - right {
+                let i = ((y * width + x) * 4) as usize;
+                frame[i + 2] = 200;
+                frame[i + 3] = 255;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn symmetric_black_borders_crop_to_the_active_picture() {
+        // Detana TwinBee shape: 320-wide geometry, ~286-wide picture.
+        let frame = frame_with_borders(320, 240, 17, 17, 0, 0);
+        assert_eq!(black_border_crop(&frame, 320, 240), (17, 0, 286, 240));
+        // Top/bottom borders crop the same way.
+        let frame = frame_with_borders(320, 240, 0, 0, 12, 12);
+        assert_eq!(black_border_crop(&frame, 320, 240), (0, 12, 320, 216));
+    }
+
+    #[test]
+    fn content_touching_an_edge_is_never_cropped() {
+        // 1UP at the very top: no row crop; full-width picture: no crop.
+        let frame = frame_with_borders(320, 240, 0, 0, 0, 0);
+        assert_eq!(black_border_crop(&frame, 320, 240), (0, 0, 320, 240));
+        // One-sided black (a dark scene edge) is not a border.
+        let frame = frame_with_borders(320, 240, 20, 0, 0, 0);
+        assert_eq!(black_border_crop(&frame, 320, 240), (0, 0, 320, 240));
+        // Borders wider than an eighth are scene, not overscan.
+        let frame = frame_with_borders(320, 240, 60, 60, 0, 0);
+        assert_eq!(black_border_crop(&frame, 320, 240), (0, 0, 320, 240));
+        // All-black frame keeps full geometry.
+        let frame = vec![0u8; 320 * 240 * 4];
+        assert_eq!(black_border_crop(&frame, 320, 240), (0, 0, 320, 240));
     }
 }

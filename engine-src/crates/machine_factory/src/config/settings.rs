@@ -1779,25 +1779,6 @@ pub static SETTINGS: &[Setting] = &[
         format: |config| vec![config.midi_in_device.clone().unwrap_or_default()],
     },
     Setting {
-        key: "virtual-keyboard",
-        scope: Scope::Host,
-        kind: ValueKind::OnOff,
-        families: Families::ALL,
-        model_limits: &[],
-        section: Some(Section::Display),
-        explicit: None,
-        file_types: &[],
-        unset_values: &[],
-        fact: ChoiceFact::None,
-        frontend_only: true,
-        clear: None,
-        apply: |config, value| {
-            config.virtual_keyboard = parse_on_off(value)?;
-            Ok(())
-        },
-        format: |config| format_on_off(config.virtual_keyboard),
-    },
-    Setting {
         key: "mouse-capture",
         scope: Scope::Host,
         kind: ValueKind::OnOff,

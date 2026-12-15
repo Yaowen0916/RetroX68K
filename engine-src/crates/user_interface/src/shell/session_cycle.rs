@@ -183,10 +183,19 @@ impl Shell {
                 host.window.display_usable_size(),
                 SESSION_MINIMUM_WINDOW_SIZE,
             );
-            if host.window.size() != (width, height)
-                && let Err(error) = host.window.set_size(width, height)
-            {
-                warn!("Failed to set the window size {width} x {height}: {error}");
+            if host.window.size() != (width, height) {
+                if let Err(error) = host.window.set_size(width, height) {
+                    warn!("Failed to set the window size {width} x {height}: {error}");
+                }
+                // Re-center after growing from the manager size: set_size
+                // keeps the top-left corner, so a taller session window
+                // would overflow the bottom of the usable area (and a
+                // window system clamping it back up deletes the top
+                // edge of the picture). Centering shares the margin
+                // between top and bottom; neither edge is sacrificed.
+                if let Err(error) = host.window.center() {
+                    warn!("Failed to center the window: {error}");
+                }
             }
         }
         host.graphics_engine

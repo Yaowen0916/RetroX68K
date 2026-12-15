@@ -3,6 +3,7 @@
 mod adpcm;
 mod dmac;
 mod fdc;
+mod floppy_attention;
 mod gvram;
 mod midi;
 mod ppi;
@@ -372,6 +373,18 @@ pub struct X68kBus<T: TraceSink = NoTrace> {
     #[cfg(feature = "sc55")]
     sc55: Option<device::sc55::Sc55>,
     fdc_forced_ready: bool,
+    /// Disk-swap attention detector (guest eject / NOT READY /
+    /// missing-address-mark streaks). Runtime only, not saved.
+    floppy_attention: floppy_attention::FloppyAttentionDetector,
+    /// Monotonic disk-transfer count for boot-warp idle detection.
+    disk_activity: u64,
+    /// A MIDI note-on was transmitted since the host last took it.
+    midi_note_on_pending: bool,
+    /// Running-status parser state for note-on detection.
+    midi_parse_status: u8,
+    midi_parse_data: [u8; 2],
+    midi_parse_data_len: u8,
+    midi_parse_in_sysex: bool,
     adpcm_cycle_remainder: u64,
     renderer: X68kRenderer,
     scheduler: X68kScheduler,
@@ -497,6 +510,13 @@ impl<T: TraceSink> X68kBus<T> {
             #[cfg(feature = "sc55")]
             sc55: None,
             fdc_forced_ready: false,
+            floppy_attention: floppy_attention::FloppyAttentionDetector::new(cpu_clock_hz),
+            disk_activity: 0,
+            midi_note_on_pending: false,
+            midi_parse_status: 0,
+            midi_parse_data: [0; 2],
+            midi_parse_data_len: 0,
+            midi_parse_in_sysex: false,
             adpcm_cycle_remainder: 0,
             renderer: X68kRenderer::new(),
             scheduler: X68kScheduler::new(),

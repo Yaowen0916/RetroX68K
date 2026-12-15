@@ -66,17 +66,18 @@ pub(crate) enum Hotkey {
     CompositePhase,
     /// Selects the next line doubling mode: auto, on and off.
     LineDoubling,
-    /// Opens the media dialog on the drive: Right Ctrl with 1 for floppy
-    /// drive 1, 2 for floppy drive 2 and 3 for the CD-ROM drive.
+    /// Legacy direct next-disk swap. Window operations need no
+    /// Ctrl any more (the swap window pops up by itself), so this
+    /// is not listed in help; it still works when pressed.
     Media(Drive),
     /// Captures the quick save.
     QuickSave,
     /// Restores the quick save.
     QuickLoad,
-    /// Shows or hides the F2 virtual Japanese keyboard bezel. Works only
-    /// when the per-game setting enables it; the hotkey itself always
-    /// exists so the help list can teach it.
-    VirtualKeyboard,
+    /// Legacy mount-panel toggle. The panel pops up by itself when
+    /// a disk swap is needed and minimizes from its top-right
+    /// button, so this is not listed in help.
+    MountWindow,
 }
 
 impl Hotkey {
@@ -97,7 +98,7 @@ impl Hotkey {
         Hotkey::Media(Drive::CdRom),
         Hotkey::QuickSave,
         Hotkey::QuickLoad,
-        Hotkey::VirtualKeyboard,
+        Hotkey::MountWindow,
     ];
 
     /// The hotkey that `scancode` gives together with Right Ctrl.
@@ -125,7 +126,7 @@ impl Hotkey {
             Hotkey::Media(Drive::CdRom) => Scancode::_3,
             Hotkey::QuickSave => Scancode::_5,
             Hotkey::QuickLoad => Scancode::_9,
-            Hotkey::VirtualKeyboard => Scancode::K,
+            Hotkey::MountWindow => Scancode::D,
         }
     }
 
@@ -147,7 +148,7 @@ impl Hotkey {
             Hotkey::Media(Drive::CdRom) => HintKey::Text("3"),
             Hotkey::QuickSave => HintKey::Text("5"),
             Hotkey::QuickLoad => HintKey::Text("9"),
-            Hotkey::VirtualKeyboard => HintKey::Text("K"),
+            Hotkey::MountWindow => HintKey::Text("D"),
         }
     }
 
@@ -169,7 +170,7 @@ impl Hotkey {
             Hotkey::Media(Drive::CdRom) => labels::CD_ROM,
             Hotkey::QuickSave => labels::QUICK_SAVE,
             Hotkey::QuickLoad => labels::QUICK_LOAD,
-            Hotkey::VirtualKeyboard => labels::VIRTUAL_KEYBOARD,
+            Hotkey::MountWindow => labels::MOUNT_WINDOW,
         }
     }
 
@@ -180,7 +181,10 @@ impl Hotkey {
             Hotkey::Crt => features.crt_effect,
             Hotkey::CompositePhase => features.composite_video,
             Hotkey::LineDoubling => features.line_doubling,
-            Hotkey::Media(drive) => features.drives.contains(&drive),
+            // Disk-swap window operations need no Ctrl: the window
+            // pops up by itself, so media/mount keys are not
+            // taught in the help list (they remain as legacy).
+            Hotkey::Media(_) | Hotkey::MountWindow => false,
             Hotkey::Help
             | Hotkey::Exit
             | Hotkey::Fullscreen
@@ -188,8 +192,7 @@ impl Hotkey {
             | Hotkey::FastForward
             | Hotkey::Scaling
             | Hotkey::QuickSave
-            | Hotkey::QuickLoad
-            | Hotkey::VirtualKeyboard => true,
+            | Hotkey::QuickLoad => true,
         }
     }
 
@@ -197,7 +200,11 @@ impl Hotkey {
     /// hotkeys of the overlays, the end of the game and fullscreen work.
     pub(crate) fn works_over_overlay(self) -> bool {
         match self {
-            Hotkey::Help | Hotkey::Exit | Hotkey::Fullscreen | Hotkey::Media(_) => true,
+            Hotkey::Help
+            | Hotkey::Exit
+            | Hotkey::Fullscreen
+            | Hotkey::Media(_)
+            | Hotkey::MountWindow => true,
             Hotkey::MouseCapture
             | Hotkey::HardReset
             | Hotkey::FastForward
@@ -206,8 +213,7 @@ impl Hotkey {
             | Hotkey::CompositePhase
             | Hotkey::LineDoubling
             | Hotkey::QuickSave
-            | Hotkey::QuickLoad
-            | Hotkey::VirtualKeyboard => false,
+            | Hotkey::QuickLoad => false,
         }
     }
 }
@@ -244,7 +250,7 @@ mod tests {
         let expected: Vec<Hotkey> = Hotkey::ALL
             .into_iter()
             .filter(|&hotkey| {
-                hotkey != Hotkey::Media(Drive::CdRom)
+                !matches!(hotkey, Hotkey::Media(_) | Hotkey::MountWindow)
                     && hotkey != Hotkey::MouseCapture
                     && hotkey != Hotkey::LineDoubling
             })
@@ -273,13 +279,16 @@ mod tests {
         ] {
             assert!(!hotkeys.contains(&missing), "{missing:?}");
         }
-        for present in [
+        // Media/mount keys are never taught: the swap window pops
+        // up by itself, no Ctrl needed.
+        for absent in [
             Hotkey::Media(Drive::Floppy(0)),
             Hotkey::Media(Drive::CdRom),
-            Hotkey::MouseCapture,
-            Hotkey::Help,
-            Hotkey::Exit,
+            Hotkey::MountWindow,
         ] {
+            assert!(!hotkeys.contains(&absent), "{absent:?}");
+        }
+        for present in [Hotkey::MouseCapture, Hotkey::Help, Hotkey::Exit] {
             assert!(hotkeys.contains(&present), "{present:?}");
         }
         let hotkeys = features(0, false, false, true, false, false).hotkeys();
@@ -306,6 +315,7 @@ mod tests {
                 Hotkey::Media(Drive::Floppy(0)),
                 Hotkey::Media(Drive::Floppy(1)),
                 Hotkey::Media(Drive::CdRom),
+                Hotkey::MountWindow,
             ]
         );
     }

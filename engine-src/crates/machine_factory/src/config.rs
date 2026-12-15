@@ -314,25 +314,23 @@ pub struct EmulatorConfig {
     /// input device. Selecting one installs the guest MIDI card even
     /// when `midi` output mode is `None`/off or MT-32.
     pub midi_in_device: Option<String>,
-    /// F2 virtual Japanese keyboard (special-key bezel), default off.
-    /// When on, cheat functions are disabled; Right Ctrl+K toggles bezel.
-    pub virtual_keyboard: bool,
     /// Mouse games (After Burner II): capture the relative mouse as
     /// soon as the session starts instead of waiting for Right Ctrl+M.
     /// Default off; the launcher sets it per game (Info MouseCapture=).
     pub mouse_capture: bool,
-    /// Boot warp (RetroX68K F2 開機加速): while the screen is black
-    /// during the first minutes after start, run as fast as the host
-    /// allows (Dracula's 1-2 minute black loading screen), resuming
-    /// normal speed as soon as a picture appears. Default off; the
-    /// launcher sets it per game (Info BootWarp=).
+    /// Boot warp (RetroX68K F2 開機加速): IPL/Human68k/driver and
+    /// disk waits run as fast as the host allows, stopping at a
+    /// title, a music selection or a key wait. Default ON for
+    /// X68000 (a PC boot's slowness need not be emulated); F2 or
+    /// the launcher (Info BootWarp=) can turn it off per game.
     pub boot_warp: bool,
     /// Unified load acceleration (RetroX68K F2 載入加速): off, auto
-    /// (black-screen warp any time), boot (black-screen warp only in
-    /// the first minutes; the old --boot-warp on), or manual (hold Tab
-    /// to fast-forward; Tab is only claimed in this mode so Human68k
-    /// typing keeps its Tab key otherwise). Warp/fast-forward mutes
-    /// audio and MIDI so notes never burst at warp rate.
+    /// (warp black/loading screens any time; the X68000 default),
+    /// boot (warp only in the first minutes; the old --boot-warp
+    /// on), or manual (hold Tab to fast-forward; Tab is only
+    /// claimed in this mode so Human68k typing keeps its Tab key
+    /// otherwise). Warp/fast-forward mutes audio and MIDI so notes
+    /// never burst at warp rate, and a MIDI note-on stops warp.
     pub load_accel: LoadAccel,
     pub boot_device: BootDevice,
     pub dos_version: HleDosVersion,
@@ -432,10 +430,15 @@ impl EmulatorConfig {
             midi: MidiDevice::default(),
             midi_device: None,
             midi_in_device: None,
-            virtual_keyboard: false,
             mouse_capture: false,
-            boot_warp: false,
-            load_accel: LoadAccel::Off,
+            // X68000: load acceleration defaults fully on. Other
+            // families keep the historical off default.
+            boot_warp: model.target() == Target::X68k,
+            load_accel: if model.target() == Target::X68k {
+                LoadAccel::Auto
+            } else {
+                LoadAccel::Off
+            },
             boot_device: BootDevice::Auto,
             dos_version: HleDosVersion::Dos620,
             ems: true,
@@ -1041,5 +1044,21 @@ impl FromStr for MidiDevice {
                 "unknown MIDI device '{s}', expected none, mt32, sc55 or external"
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod load_accel_default_tests {
+    use super::{EmulatorConfig, LoadAccel, MachineSelection};
+
+    /// X68000 load acceleration defaults fully on (Chang: a PC
+    /// boot's slowness need not be emulated); F2 can turn it off.
+    #[cfg(feature = "x68k")]
+    #[test]
+    fn x68k_load_accel_defaults_to_auto() {
+        let config =
+            EmulatorConfig::for_model(MachineSelection::X68k(machine_x68k::X68kModel::X68000));
+        assert_eq!(config.load_accel, LoadAccel::Auto);
+        assert!(config.boot_warp);
     }
 }

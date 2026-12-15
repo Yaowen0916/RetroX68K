@@ -6,13 +6,13 @@ mod display;
 mod emulation;
 mod input_events;
 mod media;
+mod mount_bezel;
 mod overlay;
 mod panic_guard;
 mod removable_media;
 mod snapshot;
 #[cfg(test)]
 mod test_support;
-mod virtual_keyboard;
 
 use std::{result, time::Instant};
 
@@ -21,7 +21,7 @@ use save_state::MachineStateBlob;
 use sdl3_backend::DisplayAspectMode;
 
 pub(crate) use self::panic_guard::catch_panic;
-use self::{overlay::SessionOverlay, virtual_keyboard::VirtualKeyboard};
+use self::{mount_bezel::MountBezel, overlay::SessionOverlay};
 use crate::{
     Result,
     config::{AspectMode, Backend, EmulatorConfig, LoadAccel, ScalingMode, WindowMode},
@@ -110,6 +110,11 @@ pub(crate) struct Session {
     fdd2_entries: Vec<ImageEntry>,
     /// Current index into fdd2_entries, or `None` if no floppy is loaded.
     fdd2_index: Option<usize>,
+    /// The last index loaded in each floppy drive. Ejecting (by the
+    /// player or the guest) remembers the position, so "next disk"
+    /// continues with the following entry of the shared list instead
+    /// of restarting at Disk1.
+    fdd_last_index: [Option<usize>; 2],
     /// CD-ROM disc image entries.
     cdrom_entries: Vec<ImageEntry>,
     /// Current index into cdrom_entries, or `None` if no disc is loaded.
@@ -117,9 +122,10 @@ pub(crate) struct Session {
     /// The open overlay over the paused game. It is the root of the pass of
     /// the session, run with `run`.
     overlay: Option<SessionOverlay>,
-    /// The F2 virtual Japanese keyboard bezel. Non-modal: it never pauses
-    /// the game and never takes the physical keyboard.
-    virtual_keyboard: VirtualKeyboard,
+    /// The disk-swap panel in the right fullscreen side bar. It
+    /// pops up by itself when a swap is needed (no Ctrl); without
+    /// a side bar the launcher swap window is the fallback.
+    mount_bezel: MountBezel,
     /// Whether the CRT effect is enabled.
     crt_enabled: bool,
     /// Composite subcarrier phase select (0..3), cycled with Right Ctrl + P. It
@@ -141,6 +147,24 @@ pub(crate) struct Session {
     /// Consecutive black / non-black frame checks (hysteresis).
     boot_warp_black_streak: u32,
     boot_warp_picture_streak: u32,
+    /// Static-frame boot warp (Human68k HDD boot text screen is not
+    /// black): signature of the last frame, how long it has been
+    /// unchanged, and guest cycles warped while static (budgeted so
+    /// a prompt/title is never warped forever).
+    boot_warp_frame_sig: u64,
+    boot_warp_static_streak: u32,
+    boot_warp_static_cycles: u64,
+    /// Frames since the last MIDI note-on. Warp never starts while
+    /// music is playing (it would mute and skip the theme).
+    boot_warp_midi_quiet_frames: u32,
+    /// The disk-activity count at the last warp check, and how many
+    /// consecutive frames it has not moved. A static screen with an
+    /// idle disk is a prompt waiting for a key: no warp.
+    boot_warp_last_disk_activity: u64,
+    boot_warp_disk_idle_frames: u32,
+    /// Frames warp stays suppressed after the player presses a key
+    /// during a warp (they are interacting; do not fight them).
+    boot_warp_suppress_frames: u32,
     /// Wall-clock instant of the last fast-forward emulation step, used to pace
     /// emulation at a fixed multiple of real time.
     last_emulation_tick: Instant,
@@ -161,6 +185,31 @@ pub(crate) struct Session {
     /// letters follow the boot device, so the mount window predicts
     /// them from this.
     boot_slot: &'static str,
+    /// How often the mount window was asked to show itself (no side
+    /// bar for the in-engine panel). Reported in the IPC status; the
+    /// mount child shows itself when it changes.
+    mount_show_requests: u64,
+    /// Effective host pause (manual or automatic): guest stepping
+    /// stops, media are flushed and MIDI is panicked. P remains the
+    /// game's own key. Always `manual_paused || auto_paused`.
+    host_paused: bool,
+    /// The player paused (mount window / bezel pause button).
+    manual_paused: bool,
+    /// The swap window auto-paused because the guest is waiting for
+    /// another disk. `resume-auto`, minimizing the window, or a
+    /// successful next-disk swap clears only this; a manual pause
+    /// is never converted into an automatic one.
+    auto_paused: bool,
+    /// How many times the swap surface auto-popped. Reported in the
+    /// IPC status; the launcher window shows itself when it changes.
+    swap_requests: u64,
+    /// The drive of the latest auto-pop, or `None` before the first.
+    swap_drive: Option<usize>,
+    /// Why the latest auto-pop happened (`none` before the first).
+    swap_reason: &'static str,
+    /// IPC/bezel restart asked; the shell runs `hard_reset` after
+    /// `poll_ipc`.
+    restart_requested: bool,
 }
 
 impl Drop for Session {
@@ -201,6 +250,30 @@ pub(super) fn flush_machine_media(machine: &mut dyn Machine) -> result::Result<(
     FlushError::combine([printer, cartridges, floppies, hard_disks])
 }
 
+/// The index FD2 starts on. When both drives carry the same list
+/// (the launcher's shared disk list), FD2 starts on the second disk
+/// so Disk1+Disk2 are mounted together, and a one-disk list leaves
+/// FD2 empty rather than double-mounting. Different lists keep the
+/// old behaviour: each drive starts on its first entry.
+pub(super) fn initial_fdd2_index(
+    fdd1_entries: &[ImageEntry],
+    fdd2_entries: &[ImageEntry],
+) -> Option<usize> {
+    if fdd2_entries.is_empty() {
+        return None;
+    }
+    let same_list = fdd1_entries.len() == fdd2_entries.len()
+        && fdd1_entries
+            .iter()
+            .zip(fdd2_entries)
+            .all(|(a, b)| a.path == b.path);
+    if same_list {
+        (fdd2_entries.len() > 1).then_some(1)
+    } else {
+        Some(0)
+    }
+}
+
 impl Session {
     /// Creates the machine of `config` and inserts the first image of every
     /// drive. `backend` decides whether the CRT effect is available.
@@ -238,12 +311,18 @@ impl Session {
                 Err(e) => return Err(Error::from(StringError(e))),
             }
         }
+        // One shared, naturally sorted list for both drives (the
+        // launcher passes it as --fdd1 and --fdd2): FD1 starts on
+        // Disk1 and FD2 on Disk2, never the same disk in both. A
+        // one-disk shared list leaves FD2 empty.
+        let fdd2_initial = initial_fdd2_index(&fdd1_entries, &fdd2_entries);
         let mut fdd2_index = None;
-        if let Some(entry) = fdd2_entries.first() {
+        if let Some(index) = fdd2_initial {
+            let entry = &fdd2_entries[index];
             match machine.insert_floppy_from_path(1, &entry.path) {
                 Ok(desc) => {
                     info!("Inserted FDD2: {desc} from {}", entry.path.display());
-                    fdd2_index = Some(0);
+                    fdd2_index = Some(index);
                 }
                 Err(e) => return Err(Error::from(StringError(e))),
             }
@@ -273,7 +352,7 @@ impl Session {
         // failed bind warns and the game runs without the channel.
         let ipc = ipc_options.and_then(crate::ipc::start);
 
-        Ok(Self {
+        let mut session = Self {
             machine,
             runtime_snapshot: None,
             cpu_hz,
@@ -300,10 +379,11 @@ impl Session {
             fdd1_index,
             fdd2_entries,
             fdd2_index,
+            fdd_last_index: [fdd1_index, fdd2_index],
             cdrom_entries,
             cdrom_index,
             overlay: None,
-            virtual_keyboard: VirtualKeyboard::new(config.virtual_keyboard),
+            mount_bezel: MountBezel::new(),
             crt_enabled: config.crt && backend == Backend::Modern,
             composite_phase: config.pc60_composite_phase,
             scaling: config.scaling,
@@ -320,14 +400,36 @@ impl Session {
                 }),
             boot_warp_black_streak: 0,
             boot_warp_picture_streak: 0,
+            boot_warp_frame_sig: 0,
+            boot_warp_static_streak: 0,
+            boot_warp_static_cycles: 0,
+            boot_warp_midi_quiet_frames: u32::MAX / 2,
+            boot_warp_last_disk_activity: 0,
+            boot_warp_disk_idle_frames: 0,
+            boot_warp_suppress_frames: 0,
             last_emulation_tick: Instant::now(),
             exit: None,
             media_flushed: false,
             earlier_flush_errors: Vec::new(),
             ipc,
             boot_slot,
+            mount_show_requests: 0,
+            host_paused: false,
+            manual_paused: false,
+            auto_paused: false,
+            swap_requests: 0,
+            swap_drive: None,
+            swap_reason: "none",
+            restart_requested: false,
             config,
-        })
+        };
+        // Seed the IPC status snapshot before the first frame so the
+        // mount window connects instantly during HDD boot.
+        let status = session.execute_ipc("status");
+        if let Some(server) = session.ipc.as_ref() {
+            server.set_status_snapshot(status);
+        }
+        Ok(session)
     }
 
     /// Writes the printer output, the cartridges, the floppy disks and the
@@ -395,6 +497,69 @@ impl Session {
     /// Whether an overlay is open.
     pub(crate) fn overlay_open(&self) -> bool {
         self.overlay.is_some()
+    }
+
+    /// Whether the host pause (manual or automatic) is active.
+    pub(crate) fn host_paused(&self) -> bool {
+        self.host_paused
+    }
+
+    /// Takes a pending IPC/bezel restart request, if any.
+    pub(crate) fn take_restart_requested(&mut self) -> bool {
+        std::mem::take(&mut self.restart_requested)
+    }
+
+    /// Whether the automatic swap pause is active (IPC status).
+    pub(crate) fn auto_paused(&self) -> bool {
+        self.auto_paused
+    }
+
+    /// Applies the manual/automatic pause pair. Pausing flushes
+    /// every medium and silences MIDI first; resuming unmutes.
+    fn apply_pause_state(&mut self, manual: bool, auto: bool) {
+        let paused = manual || auto;
+        if paused && !self.host_paused {
+            let result = flush_machine_media(self.machine.as_mut());
+            self.keep_flush_result(result);
+            self.machine.midi_panic();
+            self.machine.set_midi_muted(true);
+        }
+        if !paused && self.host_paused {
+            self.machine.set_midi_muted(false);
+        }
+        self.manual_paused = manual;
+        self.auto_paused = auto;
+        self.host_paused = paused;
+        self.mount_bezel.dirty = true;
+    }
+
+    /// The player's pause button / IPC `pause`: manual pause only.
+    /// It never clears or converts an automatic pause.
+    pub(super) fn set_manual_paused(&mut self, paused: bool) {
+        self.apply_pause_state(paused, self.auto_paused);
+    }
+
+    /// The swap window's automatic pause. A manual pause already in
+    /// effect stays manual: auto-pause is not layered over it, so
+    /// `resume-auto` can never resume a game the player paused.
+    pub(super) fn set_auto_paused(&mut self, paused: bool) {
+        if paused && self.manual_paused {
+            return;
+        }
+        self.apply_pause_state(self.manual_paused, paused);
+    }
+
+    /// IPC `resume-auto` / minimizing the swap window / a successful
+    /// next-disk swap: clears only the automatic pause.
+    pub(super) fn resume_auto(&mut self) {
+        if self.auto_paused {
+            self.apply_pause_state(self.manual_paused, false);
+        }
+    }
+
+    /// IPC `resume` / restart: clears manual and automatic pause.
+    pub(super) fn resume_all(&mut self) {
+        self.apply_pause_state(false, false);
     }
 
     /// The reason the session ends, once one is known.
@@ -467,7 +632,6 @@ impl Session {
     pub(crate) fn focus_lost(&mut self, host: &mut Host) {
         self.set_fast_forward(false, host);
         self.release_mouse_buttons();
-        self.virtual_keyboard_release_all();
         // External MIDI: silence held notes now; the guest sequencer
         // is paused with the window, so note-offs would otherwise
         // never arrive and the module drones on the last note.
@@ -511,10 +675,10 @@ impl Session {
     }
 
     /// Whether relative mouse capture is actually in effect: the user
-    /// captured the mouse and the virtual keyboard bezel has not
-    /// suspended the capture to show the OS cursor.
+    /// captured the mouse and the mount panel has not suspended the
+    /// capture to show the OS cursor.
     pub(super) fn mouse_capture_active(&self) -> bool {
-        self.mouse_captured && !self.virtual_keyboard.capture_suspended
+        self.mouse_captured && !self.mount_bezel.capture_suspended
     }
 
     /// Toggles mouse capture (relative mouse mode) on the window.
@@ -535,10 +699,10 @@ impl Session {
         }
 
         self.mouse_captured = desired;
-        // An explicit toggle wins over the bezel suspension: capturing
-        // again while the bezel is shown returns the mouse to the guest,
+        // An explicit toggle wins over the panel suspension: capturing
+        // again while the panel is shown returns the mouse to the guest,
         // and releasing clears a pending suspension.
-        self.virtual_keyboard.capture_suspended = false;
+        self.mount_bezel.capture_suspended = false;
 
         if !self.mouse_captured {
             self.release_mouse_buttons();

@@ -2,16 +2,15 @@
 
 use std::convert::Infallible;
 
-use common::{error, info};
+use common::{FloppyAttention, FloppyAttentionReason, error, info};
 use gui::component::{Status, run};
 use stack_vec::StackVec;
 
-use super::{Session, overlay::SessionOverlay};
+use super::{Session, SessionExit, overlay::SessionOverlay};
 use crate::{
     host::Host,
     media_dialog::{
-        Drive, DriveMedia, Drives, HotkeyAction, MAXIMUM_DRIVES, MediaChoice, MediaDialog,
-        available_drives, hotkey_action,
+        Drive, DriveMedia, Drives, MAXIMUM_DRIVES, MediaChoice, MediaDialog, available_drives,
     },
 };
 
@@ -20,12 +19,74 @@ impl Session {
     pub(super) fn eject_floppy(&mut self, drive: usize) {
         self.flush_floppies_before_swap();
         self.machine.eject_floppy(drive);
+        // Remember the position: the next disk continues after it.
+        if drive < 2
+            && let Some(index) = self.floppy_index(drive)
+        {
+            self.fdd_last_index[drive] = Some(index);
+        }
         match drive {
             0 => self.fdd1_index = None,
             1 => self.fdd2_index = None,
             _ => {}
         }
+        self.mount_bezel.dirty = true;
         info!("Ejected FDD{}", drive + 1);
+    }
+
+    /// The loaded index of floppy `drive`, if any.
+    pub(super) fn floppy_index(&self, drive: usize) -> Option<usize> {
+        match drive {
+            0 => self.fdd1_index,
+            1 => self.fdd2_index,
+            _ => None,
+        }
+    }
+
+    /// The swap list of floppy `drive`.
+    pub(super) fn floppy_entries(&self, drive: usize) -> &[crate::media_dialog::ImageEntry] {
+        match drive {
+            0 => &self.fdd1_entries,
+            _ => &self.fdd2_entries,
+        }
+    }
+
+    /// Whether `path` is already mounted in the other floppy drive.
+    /// The same disk must never sit in both drives: with one shared
+    /// list that is the same index, and path comparison also covers
+    /// lists that merely overlap.
+    fn mounted_in_other_drive(&self, drive: usize, path: &std::path::Path) -> bool {
+        let other = 1 - drive.min(1);
+        self.floppy_index(other)
+            .and_then(|index| self.floppy_entries(other).get(index))
+            .is_some_and(|entry| entry.path == path)
+    }
+
+    /// The next disk for `drive`: the entry after the loaded (or
+    /// last loaded) one, wrapping, skipping a disk the other drive
+    /// holds. `None` when the list has nothing else to offer (empty,
+    /// or its only disk is already in this drive).
+    pub(super) fn next_floppy_index(&self, drive: usize) -> Option<usize> {
+        let entries = self.floppy_entries(drive);
+        if entries.is_empty() {
+            return None;
+        }
+        let current = self.floppy_index(drive);
+        let start = current.or(self.fdd_last_index[drive.min(1)]);
+        for step in 1..=entries.len() {
+            let candidate = match start {
+                Some(index) => (index + step) % entries.len(),
+                None => step - 1,
+            };
+            if Some(candidate) == current {
+                continue;
+            }
+            if self.mounted_in_other_drive(drive, &entries[candidate].path) {
+                continue;
+            }
+            return Some(candidate);
+        }
+        None
     }
 
     /// Writes the floppy disks back and inserts the configured floppy image
@@ -39,6 +100,12 @@ impl Session {
 
         if index >= entries.len() {
             return Err(format!("floppy image index {index} is not available"));
+        }
+        if self.mounted_in_other_drive(drive, &entries[index].path) {
+            return Err(format!(
+                "floppy image {} is already mounted in the other drive",
+                entries[index].name
+            ));
         }
 
         let path = entries[index].path.clone();
@@ -62,6 +129,10 @@ impl Session {
             1 => self.fdd2_index = Some(index),
             _ => {}
         }
+        if drive < 2 {
+            self.fdd_last_index[drive] = Some(index);
+        }
+        self.mount_bezel.dirty = true;
         Ok(())
     }
 
@@ -109,6 +180,9 @@ impl Session {
         if !path.is_file() {
             return Err(format!("floppy image not found: {}", path.display()));
         }
+        if self.mounted_in_other_drive(drive, path) {
+            return Err("floppy image is already mounted in the other drive".to_owned());
+        }
         self.flush_floppies_before_swap();
         match self.machine.insert_floppy_from_path(drive, path) {
             Ok(description) => {
@@ -123,53 +197,92 @@ impl Session {
                 return Err(error);
             }
         }
-        let entries = match drive {
-            0 => &mut self.fdd1_entries,
-            _ => &mut self.fdd2_entries,
+        // Both drives carry one shared list: the image joins both
+        // lists at the same position, so indices agree everywhere
+        // (status, next-disk, the other drive's list).
+        let position = |entries: &[crate::media_dialog::ImageEntry]| {
+            entries.iter().position(|entry| entry.path == path)
         };
-        let index = match entries.iter().position(|entry| entry.path == path) {
-            Some(index) => index,
-            None => {
-                entries.push(crate::media_dialog::ImageEntry::new(path.to_path_buf()));
-                entries.len() - 1
+        let index = match (position(&self.fdd1_entries), position(&self.fdd2_entries)) {
+            (Some(a), Some(b)) if a != b => {
+                // Diverged lists: the target drive's position wins
+                // and the other list is re-aligned to it.
+                let (index, other, from) = if drive == 0 { (a, 1, b) } else { (b, 0, a) };
+                let entries = match other {
+                    0 => &mut self.fdd1_entries,
+                    _ => &mut self.fdd2_entries,
+                };
+                let entry = entries.remove(from);
+                let at = index.min(entries.len());
+                entries.insert(at, entry);
+                let remap = |value: &mut Option<usize>| {
+                    *value = value.map(|loaded| {
+                        if loaded == from {
+                            at
+                        } else if from < loaded && loaded <= at {
+                            loaded - 1
+                        } else if at <= loaded && loaded < from {
+                            loaded + 1
+                        } else {
+                            loaded
+                        }
+                    });
+                };
+                match other {
+                    0 => remap(&mut self.fdd1_index),
+                    _ => remap(&mut self.fdd2_index),
+                }
+                remap(&mut self.fdd_last_index[other]);
+                index
+            }
+            (Some(index), Some(_)) => index,
+            (Some(index), None) => {
+                self.insert_entry_synced(1, index, path);
+                index
+            }
+            (None, Some(index)) => {
+                self.insert_entry_synced(0, index, path);
+                index
+            }
+            (None, None) => {
+                let index = self.fdd1_entries.len().max(self.fdd2_entries.len());
+                self.insert_entry_synced(0, index, path);
+                self.insert_entry_synced(1, index, path);
+                index
             }
         };
         match drive {
             0 => self.fdd1_index = Some(index),
             _ => self.fdd2_index = Some(index),
         }
+        self.fdd_last_index[drive] = Some(index);
+        self.mount_bezel.dirty = true;
         Ok(())
     }
 
-    /// Inserts the CD-ROM image at `path` (any host path). See
-    /// [`Session::mount_floppy_path`] for the swap-list rule.
-    pub(super) fn mount_cdrom_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        if !path.is_file() {
-            return Err(format!("CD-ROM image not found: {}", path.display()));
-        }
-        match self.machine.insert_cdrom(path) {
-            Ok(description) => {
-                info!("Mounted CD-ROM: {description} from {}", path.display());
-            }
-            Err(error) => {
-                error!("Failed to mount CD-ROM: {error}");
-                return Err(error);
-            }
-        }
-        let index = match self
-            .cdrom_entries
-            .iter()
-            .position(|entry| entry.path == path)
-        {
-            Some(index) => index,
-            None => {
-                self.cdrom_entries
-                    .push(crate::media_dialog::ImageEntry::new(path.to_path_buf()));
-                self.cdrom_entries.len() - 1
+    /// Inserts `path` into the swap list of `drive` at `index`
+    /// (clamped to the end), shifting that drive's loaded/last
+    /// indices so they keep pointing at the same disk.
+    fn insert_entry_synced(&mut self, drive: usize, index: usize, path: &std::path::Path) {
+        let entries = match drive {
+            0 => &mut self.fdd1_entries,
+            _ => &mut self.fdd2_entries,
+        };
+        let at = index.min(entries.len());
+        entries.insert(
+            at,
+            crate::media_dialog::ImageEntry::new(path.to_path_buf()),
+        );
+        let shift = |value: &mut Option<usize>| {
+            if value.is_some_and(|loaded| loaded >= at) {
+                *value = value.map(|loaded| loaded + 1);
             }
         };
-        self.cdrom_index = Some(index);
-        Ok(())
+        match drive {
+            0 => shift(&mut self.fdd1_index),
+            _ => shift(&mut self.fdd2_index),
+        }
+        shift(&mut self.fdd_last_index[drive]);
     }
 
     /// The loaded image path of one slot for the IPC status reply, or
@@ -184,12 +297,43 @@ impl Session {
     /// Executes one IPC command line (see `crate::ipc` for the
     /// protocol) and returns the reply line. This runs only on the
     /// session main loop; the socket threads queue, never execute.
-    /// HDD slots are reported but refuse mount/eject: a write-through
-    /// image must not be swapped under the running guest.
+    /// Only floppy next/eject/mount are window operations; CD/HDD
+    /// mount/eject answer `err unsupported`.
     pub(crate) fn execute_ipc(&mut self, line: &str) -> String {
         let line = line.trim();
+        if line == "stop" {
+            // Mount-window stop button: the shell flushes media in
+            // end_session before the process goes away. This is how
+            // an HDD image gets changed: stop, swap the .hdf, restart.
+            self.request_exit(SessionExit::UserExit);
+            return "ok stop".to_owned();
+        }
         if line == "ping" {
             return "ok pong".to_owned();
+        }
+        if line == "pause" {
+            // Manual pause; an automatic pause is left as it is.
+            self.set_manual_paused(true);
+            return "ok pause".to_owned();
+        }
+        if line == "resume" {
+            self.resume_all();
+            return "ok resume".to_owned();
+        }
+        if line == "resume-auto" {
+            // Minimizing the swap window: clear only the automatic
+            // pause, never a manual one.
+            self.resume_auto();
+            return "ok resume-auto".to_owned();
+        }
+        if line == "restart" {
+            // Applied by the shell after poll_ipc via hard_reset,
+            // which puts FD1/FD2 back on Disk1/Disk2.
+            self.resume_all();
+            self.swap_drive = None;
+            self.swap_reason = "none";
+            self.restart_requested = true;
+            return "ok restart".to_owned();
         }
         if line == "status" {
             let hdd1 = self
@@ -204,14 +348,27 @@ impl Session {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "-".to_owned());
+            let index = |value: Option<usize>| value.map_or(-1, |value| value as i64);
             return format!(
-                "ok\tboot\t{}\tfd1\t{}\tfd2\t{}\thdd1\t{}\thdd2\t{}\tcd\t{}",
+                "ok\tboot\t{}\tfd1\t{}\tfd2\t{}\thdd1\t{}\thdd2\t{}\tcd\t{}\tshow\t{}\tpaused\t{}\tfd1idx\t{}\tfd1total\t{}\tfd1next\t{}\tfd2idx\t{}\tfd2total\t{}\tfd2next\t{}\tswap\t{}\tswapdrive\t{}\tswapreason\t{}\tautopaused\t{}",
                 self.boot_slot,
                 Self::slot_path(&self.fdd1_entries, self.fdd1_index),
                 Self::slot_path(&self.fdd2_entries, self.fdd2_index),
                 hdd1,
                 hdd2,
                 Self::slot_path(&self.cdrom_entries, self.cdrom_index),
+                self.mount_show_requests,
+                u8::from(self.host_paused),
+                index(self.fdd1_index),
+                self.fdd1_entries.len(),
+                Self::slot_path(&self.fdd1_entries, self.next_floppy_index(0)),
+                index(self.fdd2_index),
+                self.fdd2_entries.len(),
+                Self::slot_path(&self.fdd2_entries, self.next_floppy_index(1)),
+                self.swap_requests,
+                index(self.swap_drive),
+                self.swap_reason,
+                u8::from(self.auto_paused),
             );
         }
         let mut parts = line.splitn(3, ' ');
@@ -219,6 +376,14 @@ impl Session {
         let slot = parts.next().unwrap_or_default();
         let rest = parts.next().unwrap_or_default().trim();
         match (verb, slot) {
+            ("next", "fd1") | ("next", "fd2") => {
+                let drive = usize::from(slot == "fd2");
+                if self.next_removable(drive) {
+                    format!("ok next {slot}")
+                } else {
+                    format!("err no-next-disk: {slot} has no other disk to insert")
+                }
+            }
             ("eject", "fd1") => {
                 self.eject_floppy(0);
                 "ok eject fd1".to_owned()
@@ -227,10 +392,6 @@ impl Session {
                 self.eject_floppy(1);
                 "ok eject fd2".to_owned()
             }
-            ("eject", "cd") => {
-                self.eject_cdrom();
-                "ok eject cd".to_owned()
-            }
             ("mount", "fd1") | ("mount", "fd2") if !rest.is_empty() => {
                 let drive = usize::from(slot == "fd2");
                 match self.mount_floppy_path(drive, std::path::Path::new(rest)) {
@@ -238,17 +399,13 @@ impl Session {
                     Err(error) => format!("err {error}"),
                 }
             }
-            ("mount", "cd") if !rest.is_empty() => {
-                match self.mount_cdrom_path(std::path::Path::new(rest)) {
-                    Ok(()) => format!("ok mount cd\t{rest}"),
-                    Err(error) => format!("err {error}"),
-                }
-            }
-            ("mount", "hdd1") | ("mount", "hdd2") | ("eject", "hdd1") | ("eject", "hdd2") => {
-                "err hdd-not-removable: stop the game to change a hard disk image".to_owned()
-            }
-            ("mount", "fd1") | ("mount", "fd2") | ("mount", "cd") => {
-                "err mount needs a path".to_owned()
+            ("mount", "fd1") | ("mount", "fd2") => "err mount needs a path".to_owned(),
+            // CD/HDD are not window operations: no SCSI/CD/local
+            // directory surface over IPC. An HDD image is changed by
+            // stopping the game and swapping the file.
+            ("mount", "cd") | ("eject", "cd") | ("mount", "hdd1") | ("mount", "hdd2")
+            | ("eject", "hdd1") | ("eject", "hdd2") | ("next", "cd") => {
+                format!("err unsupported: {verb} {slot}")
             }
             _ => format!("err unknown-command: {line}"),
         }
@@ -258,6 +415,13 @@ impl Session {
     /// executes them here, on the session main loop. Called once per
     /// frame by the shell; a no-op without an IPC server.
     pub(crate) fn poll_ipc(&mut self) {
+        if self.ipc.is_none() {
+            return;
+        }
+        let status = self.execute_ipc("status");
+        if let Some(server) = self.ipc.as_ref() {
+            server.set_status_snapshot(status);
+        }
         let Some(server) = self.ipc.as_ref() else {
             return;
         };
@@ -315,35 +479,139 @@ impl Session {
         }
     }
 
-    /// Opens the media dialog on the tab of `drive`, switches to that tab or
-    /// closes the dialog when it shows that tab already. An open help overlay
-    /// gives way to the media dialog.
-    pub(super) fn media_hotkey(&mut self, drive: Drive, host: &mut Host) {
-        if !host.gui_available() {
-            return;
+    /// Inserts the next disk of floppy `drive` (0 = FD1, 1 = FD2)
+    /// from the shared list, skipping a disk the other drive holds.
+    /// A successful swap clears the automatic pause: the guest was
+    /// waiting for exactly this. Returns whether a disk went in.
+    pub(super) fn next_removable(&mut self, drive: usize) -> bool {
+        if drive > 1 {
+            return false;
         }
-        let drives = self.media_drives();
-        let open_tab = match &self.overlay {
-            Some(SessionOverlay::Media(dialog)) => Some(dialog.tab()),
-            Some(SessionOverlay::Help(_)) | None => None,
+        let Some(next) = self.next_floppy_index(drive) else {
+            return false;
         };
-        match hotkey_action(&drives, open_tab, drive) {
-            HotkeyAction::Open(tab) => self.open_media_dialog(drives, tab, host),
-            HotkeyAction::Switch(tab) => {
-                let loaded = self.loaded_image(drive);
-                if let Some(SessionOverlay::Media(dialog)) = self.overlay.as_mut() {
-                    dialog.switch_tab(tab, loaded);
-                }
-                self.media_pass(host);
+        match self.select_floppy(drive, next) {
+            Ok(()) => {
+                self.mount_bezel.highlight = None;
+                self.mount_bezel.dirty = true;
+                self.resume_auto();
+                true
             }
-            HotkeyAction::Close => self.close_overlay(host),
-            HotkeyAction::Unavailable => {
-                info!("This machine has no {} drive", drive.log_name());
+            Err(error) => {
+                error!("Next-disk swap failed: {error}");
+                false
             }
         }
     }
 
+    /// Legacy direct-swap hotkey path (no longer taught in help:
+    /// window operations need no Ctrl, the swap window pops up by
+    /// itself). CD has no next-disc operation any more.
+    pub(super) fn media_hotkey(&mut self, drive: Drive, host: &mut Host) {
+        let _ = host;
+        if matches!(self.overlay, Some(SessionOverlay::Media(_))) {
+            self.close_overlay(host);
+        }
+        match drive {
+            Drive::Floppy(number) => {
+                if self.next_removable(number) {
+                    info!("FD{}: next disk inserted", number + 1);
+                } else {
+                    info!("FD{}: no other disk to insert", number + 1);
+                }
+            }
+            Drive::CdRom => info!("CD: no swap operation"),
+        }
+    }
+
+    /// Polls the machine's disk-swap detector once per frame (the
+    /// shell calls this after `run_frame`, before `poll_ipc`, so the
+    /// status snapshot already carries the auto-pop). When the guest
+    /// is waiting for another disk, the swap surface pops up by
+    /// itself and the game auto-pauses.
+    pub(crate) fn poll_floppy_attention(&mut self, host: &Host) {
+        while let Some(attention) = self.machine.take_floppy_attention() {
+            let panel = self.mount_panel_available(host);
+            self.handle_floppy_attention(attention, panel, Some(host));
+        }
+    }
+
+    /// One detector event. `panel_available` is whether the right
+    /// side bar can hold the in-engine panel; without it the
+    /// launcher's small window is called through the IPC counters.
+    fn handle_floppy_attention(
+        &mut self,
+        attention: FloppyAttention,
+        panel_available: bool,
+        host: Option<&Host>,
+    ) {
+        let drive = attention.drive;
+        if drive > 1 {
+            return;
+        }
+        if attention.reason == FloppyAttentionReason::GuestEject {
+            // Sync the swap list with the guest: the slot is empty
+            // now, and "next" continues after the ejected position.
+            if let Some(index) = self.floppy_index(drive) {
+                self.fdd_last_index[drive] = Some(index);
+            }
+            match drive {
+                0 => self.fdd1_index = None,
+                _ => self.fdd2_index = None,
+            }
+            self.mount_bezel.dirty = true;
+        }
+        if self.boot_warping {
+            // Warp runs guest time fast; its retries are not a swap
+            // request. The detector resets when the warp ends and a
+            // still-waiting guest re-triggers at normal speed. The
+            // guest-eject sync above still applies.
+            return;
+        }
+        // Only pop up when there is an unmounted next disk to offer:
+        // a candidate that is just the ejected disk again (one-disk
+        // list, or every other disk is in the other drive) is not a
+        // swap. A list with nothing to swap never pops up.
+        let Some(next) = self.next_floppy_index(drive) else {
+            return;
+        };
+        if self.floppy_index(drive).is_none() && Some(next) == self.fdd_last_index[drive] {
+            return;
+        }
+        self.swap_requests += 1;
+        self.swap_drive = Some(drive);
+        self.swap_reason = match attention.reason {
+            FloppyAttentionReason::GuestEject => "eject",
+            FloppyAttentionReason::NotReady => "not-ready",
+            FloppyAttentionReason::MissingAddressMark => "missing",
+        };
+        // Auto-pause, unless the player already paused manually
+        // (that pause stays manual and is never auto-resumed).
+        self.set_auto_paused(true);
+        if panel_available {
+            self.mount_bezel.visible = true;
+            self.mount_bezel.minimized = false;
+            self.mount_bezel.highlight = Some(drive);
+            self.mount_bezel.stop_armed = false;
+            self.mount_bezel.dirty = true;
+            if let Some(host) = host {
+                self.suspend_mouse_capture_for_bezel(host);
+            }
+        } else {
+            self.mount_show_requests += 1;
+        }
+        info!(
+            "FD{} needs the next disk ({}): swap window shown{}",
+            drive + 1,
+            self.swap_reason,
+            if self.auto_paused { ", auto-paused" } else { "" }
+        );
+    }
+
     /// Opens the media dialog over `drives` on the tab `tab`.
+    /// Legacy surface: disk swaps pop up by themselves now, so
+    /// nothing opens this in the RetroX68K flow.
+    #[allow(dead_code)]
     fn open_media_dialog(&mut self, drives: Drives, tab: usize, host: &mut Host) {
         let loaded = self.loaded_image(drives[tab]);
         let dialog = MediaDialog::new(drives, tab, loaded);
@@ -423,6 +691,7 @@ mod tests {
 
     use gui::component::Status;
 
+    use super::super::SessionExit;
     use super::super::test_support::{CallLog, fake_machine, session_with};
     use crate::media_dialog::{Drive, ImageEntry, MediaChoice};
 
@@ -547,16 +816,27 @@ mod tests {
         let mut session = session_with_media(&log);
         session.boot_slot = "fd1";
         session.fdd1_index = Some(1);
+        session.fdd_last_index[0] = Some(1);
         session.config.hdd1 = Some(PathBuf::from("game.hdf"));
         assert_eq!(
             session.execute_ipc("status"),
-            "ok\tboot\tfd1\tfd1\tfirst-b.d88\tfd2\t-\thdd1\tgame.hdf\thdd2\t-\tcd\t-"
+            "ok\tboot\tfd1\tfd1\tfirst-b.d88\tfd2\t-\thdd1\tgame.hdf\thdd2\t-\tcd\t-\tshow\t0\tpaused\t0\tfd1idx\t1\tfd1total\t2\tfd1next\tfirst-a.d88\tfd2idx\t-1\tfd2total\t2\tfd2next\tsecond-a.d88\tswap\t0\tswapdrive\t-1\tswapreason\tnone\tautopaused\t0"
         );
         assert_eq!(session.execute_ipc("ping"), "ok pong");
     }
 
+    /// Verifies that the mount-window stop button ends the session
+    /// through the user-exit path (media flush happens in end_session).
+    #[test]
+    fn ipc_stop_requests_user_exit() {
+        let log = CallLog::default();
+        let mut session = session_with_media(&log);
+        assert_eq!(session.execute_ipc("stop"), "ok stop");
+        assert_eq!(session.exit(), Some(&SessionExit::UserExit));
+    }
+
     /// Verifies IPC mount of an arbitrary host path, eject, and that
-    /// the mounted image joins the swap list.
+    /// the mounted image joins both swap lists at the same position.
     #[test]
     fn ipc_mount_and_eject_by_path() {
         let log = CallLog::default();
@@ -567,8 +847,11 @@ mod tests {
         let reply = session.execute_ipc(&format!("mount fd2 {}", image.display()));
         assert_eq!(reply, format!("ok mount fd2\t{}", image.display()));
         assert_eq!(session.fdd2_index, Some(2), "appended to the swap list");
+        assert_eq!(session.fdd1_entries.len(), 3, "both lists stay in sync");
+        assert_eq!(session.fdd1_entries[2].path, image);
         assert_eq!(session.execute_ipc("eject fd2"), "ok eject fd2");
         assert_eq!(session.fdd2_index, None);
+        assert_eq!(session.fdd_last_index[1], Some(2), "position remembered");
         // Mounting the same path again reuses its swap-list entry.
         let reply = session.execute_ipc(&format!("mount fd2 {}", image.display()));
         assert!(reply.starts_with("ok mount fd2"), "{reply}");
@@ -576,23 +859,23 @@ mod tests {
         let _ = std::fs::remove_file(&image);
     }
 
-    /// Verifies that IPC refuses HDD mount/eject and a missing image,
-    /// and that a failed mount keeps the loaded disk.
+    /// Verifies that IPC refuses CD/HDD operations outright and a
+    /// missing image, and that a failed mount keeps the loaded disk.
     #[test]
-    fn ipc_refuses_hdd_and_missing_images() {
+    fn ipc_refuses_cd_hdd_and_missing_images() {
         let log = CallLog::default();
         let mut session = session_with_media(&log);
         session.fdd1_index = Some(0);
-        assert!(
-            session
-                .execute_ipc("eject hdd1")
-                .starts_with("err hdd-not-removable")
-        );
-        assert!(
-            session
-                .execute_ipc("mount hdd2 other.hdf")
-                .starts_with("err hdd-not-removable")
-        );
+        for command in [
+            "eject hdd1",
+            "mount hdd2 other.hdf",
+            "eject cd",
+            "mount cd disc.cue",
+            "next cd",
+        ] {
+            let reply = session.execute_ipc(command);
+            assert!(reply.starts_with("err unsupported"), "{command}: {reply}");
+        }
         let reply = session.execute_ipc("mount fd1 /no/such/disk.dim");
         assert!(reply.starts_with("err floppy image not found"), "{reply}");
         assert_eq!(session.fdd1_index, Some(0), "current disk stays");
@@ -607,6 +890,215 @@ mod tests {
                 .starts_with("err unknown-command")
         );
         assert!(log.borrow().is_empty(), "nothing reached the machine");
+    }
+
+    /// A session whose two drives share one three-disk list, FD1 on
+    /// Disk1 and FD2 on Disk2, as the launcher passes it.
+    fn session_with_shared_list(log: &CallLog) -> super::Session {
+        let mut session = session_with(fake_machine(log));
+        let entries = || {
+            vec![
+                ImageEntry::new(PathBuf::from("Disk1.dim")),
+                ImageEntry::new(PathBuf::from("Disk2.dim")),
+                ImageEntry::new(PathBuf::from("Disk3.dim")),
+            ]
+        };
+        session.fdd1_entries = entries();
+        session.fdd2_entries = entries();
+        session.fdd1_index = Some(0);
+        session.fdd2_index = Some(1);
+        session.fdd_last_index = [Some(0), Some(1)];
+        session
+    }
+
+    /// Verifies the shared-list rules: FD2 starts on Disk2, next
+    /// skips the disk the other drive holds, the same disk cannot
+    /// be selected into both drives, and eject remembers position.
+    #[test]
+    fn shared_list_next_skips_the_other_drives_disk() {
+        let log = CallLog::default();
+        let mut session = session_with_shared_list(&log);
+        assert_eq!(
+            super::super::initial_fdd2_index(&session.fdd1_entries, &session.fdd2_entries),
+            Some(1),
+            "FD2 starts on Disk2"
+        );
+        // FD1 next: Disk2 is in FD2, so Disk3 goes in.
+        assert_eq!(session.execute_ipc("next fd1"), "ok next fd1");
+        assert_eq!(session.fdd1_index, Some(2));
+        // FD2 next: Disk3 is now in FD1, so it wraps to Disk1.
+        assert_eq!(session.execute_ipc("next fd2"), "ok next fd2");
+        assert_eq!(session.fdd2_index, Some(0));
+        // Selecting the other drive's disk is refused.
+        assert!(session.select_floppy(0, 0).is_err());
+        assert_eq!(session.fdd1_index, Some(2), "unchanged after refusal");
+        // Eject remembers the position; next continues after it
+        // (Disk3 ejected from FD1, Disk1 is in FD2, so Disk2).
+        assert_eq!(session.execute_ipc("eject fd1"), "ok eject fd1");
+        assert_eq!(session.fdd_last_index[0], Some(2));
+        assert_eq!(session.execute_ipc("next fd1"), "ok next fd1");
+        assert_eq!(session.fdd1_index, Some(1));
+    }
+
+    /// Verifies a one-disk shared list leaves FD2 empty and next
+    /// has nothing to offer while the disk is mounted.
+    #[test]
+    fn one_disk_shared_list_leaves_fd2_empty() {
+        let log = CallLog::default();
+        let mut session = session_with(fake_machine(&log));
+        let entries = || vec![ImageEntry::new(PathBuf::from("Disk1.dim"))];
+        session.fdd1_entries = entries();
+        session.fdd2_entries = entries();
+        assert_eq!(
+            super::super::initial_fdd2_index(&session.fdd1_entries, &session.fdd2_entries),
+            None
+        );
+        session.fdd1_index = Some(0);
+        session.fdd_last_index[0] = Some(0);
+        assert!(
+            session.execute_ipc("next fd1").starts_with("err no-next-disk"),
+            "the only disk is already in"
+        );
+        assert!(
+            session.execute_ipc("next fd2").starts_with("err no-next-disk"),
+            "the only disk is in FD1"
+        );
+    }
+
+    /// Verifies pause semantics: pause is manual, resume clears
+    /// both, resume-auto clears only the automatic pause, and a
+    /// manual pause is never converted into an automatic one.
+    #[test]
+    fn ipc_pause_resume_and_resume_auto_semantics() {
+        let log = CallLog::default();
+        let mut session = session_with_media(&log);
+        assert_eq!(session.execute_ipc("pause"), "ok pause");
+        assert!(session.host_paused());
+        assert!(!session.auto_paused());
+        // resume-auto does not touch a manual pause.
+        assert_eq!(session.execute_ipc("resume-auto"), "ok resume-auto");
+        assert!(session.host_paused(), "manual pause survives resume-auto");
+        assert_eq!(session.execute_ipc("resume"), "ok resume");
+        assert!(!session.host_paused());
+        // Automatic pause, then resume-auto clears it.
+        session.set_auto_paused(true);
+        assert!(session.host_paused() && session.auto_paused());
+        assert_eq!(session.execute_ipc("resume-auto"), "ok resume-auto");
+        assert!(!session.host_paused());
+        // Restart clears both pauses and asks for the hard reset.
+        session.set_auto_paused(true);
+        session.set_manual_paused(true);
+        assert_eq!(session.execute_ipc("restart"), "ok restart");
+        assert!(!session.host_paused() && !session.auto_paused());
+        assert!(session.take_restart_requested());
+    }
+
+    /// Verifies the auto-pop: guest eject syncs the index, the swap
+    /// counters move, the game auto-pauses, and a successful next
+    /// resumes it. Without a side bar the launcher window is
+    /// called through the show counter instead.
+    #[test]
+    fn attention_pops_up_auto_pauses_and_next_resumes() {
+        use common::{FloppyAttention, FloppyAttentionReason};
+        let log = CallLog::default();
+        let mut session = session_with_shared_list(&log);
+        // Guest ejects Disk1 from FD1; Disk3 is the unmounted next
+        // (Disk2 sits in FD2). No panel: launcher window path.
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 0,
+                reason: FloppyAttentionReason::GuestEject,
+            },
+            false,
+            None,
+        );
+        assert_eq!(session.fdd1_index, None, "guest eject synced");
+        assert_eq!(session.fdd_last_index[0], Some(0));
+        assert_eq!(session.swap_requests, 1);
+        assert_eq!(session.swap_drive, Some(0));
+        assert_eq!(session.swap_reason, "eject");
+        assert_eq!(session.mount_show_requests, 1, "launcher window called");
+        assert!(session.auto_paused() && session.host_paused());
+        let status = session.execute_ipc("status");
+        assert!(status.contains("\tswap\t1\tswapdrive\t0\tswapreason\teject\tautopaused\t1"), "{status}");
+        assert!(status.contains("\tfd1next\tDisk3.dim\t"), "{status}");
+        // Next inserts Disk3 and resumes automatically.
+        assert_eq!(session.execute_ipc("next fd1"), "ok next fd1");
+        assert_eq!(session.fdd1_index, Some(2));
+        assert!(!session.auto_paused() && !session.host_paused());
+    }
+
+    /// Verifies the panel path of an auto-pop, the manual-pause
+    /// rule, boot-warp suppression, and no pop without a next disk.
+    #[test]
+    fn attention_panel_manual_pause_warp_and_no_next() {
+        use common::{FloppyAttention, FloppyAttentionReason};
+        let log = CallLog::default();
+
+        // With a panel: visible, highlighted, no show-counter bump.
+        let mut session = session_with_shared_list(&log);
+        session.mount_bezel.minimized = true;
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 1,
+                reason: FloppyAttentionReason::MissingAddressMark,
+            },
+            true,
+            None,
+        );
+        assert!(session.mount_bezel.visible && !session.mount_bezel.minimized);
+        assert_eq!(session.mount_bezel.highlight, Some(1));
+        assert_eq!(session.mount_show_requests, 0);
+        assert!(session.auto_paused());
+
+        // Manually paused: the pop still shows, but the pause stays
+        // manual and resume-auto cannot resume the game.
+        let mut session = session_with_shared_list(&log);
+        session.set_manual_paused(true);
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 0,
+                reason: FloppyAttentionReason::NotReady,
+            },
+            false,
+            None,
+        );
+        assert_eq!(session.swap_requests, 1);
+        assert!(!session.auto_paused(), "manual pause is not converted");
+        session.resume_auto();
+        assert!(session.host_paused(), "still manually paused");
+
+        // Boot warp suppresses the pop but still syncs a guest eject.
+        let mut session = session_with_shared_list(&log);
+        session.boot_warping = true;
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 0,
+                reason: FloppyAttentionReason::GuestEject,
+            },
+            false,
+            None,
+        );
+        assert_eq!(session.fdd1_index, None, "eject synced during warp");
+        assert_eq!(session.swap_requests, 0, "no pop during warp");
+        assert!(!session.host_paused());
+
+        // Nothing to swap (one disk, ejected): no pop.
+        let mut session = session_with(fake_machine(&log));
+        session.fdd1_entries = vec![ImageEntry::new(PathBuf::from("Disk1.dim"))];
+        session.fdd2_entries = vec![ImageEntry::new(PathBuf::from("Disk1.dim"))];
+        session.fdd1_index = Some(0);
+        session.fdd_last_index[0] = Some(0);
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 0,
+                reason: FloppyAttentionReason::GuestEject,
+            },
+            false,
+            None,
+        );
+        assert_eq!(session.swap_requests, 0, "no unmounted next disk");
+        assert!(!session.host_paused());
     }
 
     /// Verifies that an eject of the CD-ROM drive ejects its disc and closes.

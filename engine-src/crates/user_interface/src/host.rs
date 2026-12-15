@@ -51,6 +51,16 @@ pub(crate) const MANAGER_WINDOW_SIZE: (u32, u32) = (1280, 800);
 /// The part of the usable display area that a new window fills at most.
 const DISPLAY_FILL: f32 = 0.9;
 
+/// Height reserved for the window decorations (title bar and borders)
+/// when fitting a window into the usable display area. The fitted size
+/// is the client area; without this reserve the decorated window is
+/// taller than the fit allowed, and the window system pushes it up so
+/// the top edge of the picture is deleted in windowed mode (Chang,
+/// 2026-12-15: 1UP / HIGH SCORE cut off at the top). Reserving the
+/// decoration height keeps the whole decorated window inside the
+/// usable area, so neither the top nor the bottom edge is sacrificed.
+const WINDOW_DECORATION_HEIGHT: u32 = 64;
+
 /// The window, the engines, the gamepad and the GUI host. They stay across
 /// sessions.
 ///
@@ -454,7 +464,11 @@ pub(crate) fn fit_window_size(
     };
     let (width, height) = requested;
     let room_width = usable_width as f32 * DISPLAY_FILL;
-    let room_height = usable_height as f32 * DISPLAY_FILL;
+    // The client height plus the decorations must fit the usable
+    // height; the decoration reserve replaces the fill margin on this
+    // axis so the picture stays as large as possible while the whole
+    // decorated window (title bar included) fits, top and bottom.
+    let room_height = usable_height.saturating_sub(WINDOW_DECORATION_HEIGHT) as f32;
     let factor = (room_width / width as f32).min(room_height / height as f32);
     if factor >= 1.0 {
         return requested;
@@ -521,7 +535,7 @@ mod tests {
         );
         assert_eq!(
             fit_window_size((1280, 960), Some((1920, 1000)), minimum),
-            (1200, 900)
+            (1248, 936)
         );
         assert_eq!(
             fit_window_size((1280, 800), Some((800, 500)), minimum),
@@ -533,7 +547,7 @@ mod tests {
                 Some((1920, 1050)),
                 logical_to_screen(MINIMUM_WINDOW_SIZE, 1.5)
             ),
-            (1536, 960)
+            (1578, 986)
         );
     }
 
@@ -627,16 +641,26 @@ mod tests {
             assert!(width >= SESSION_MINIMUM_WINDOW_SIZE.0);
             assert!(height >= SESSION_MINIMUM_WINDOW_SIZE.1);
         }
-        // Exact sizes: 90% of the usable height drives 1080p-class
-        // displays; a 720p display keeps a full 4:3 window.
+        // Exact sizes: on a 1080p-class display the full 1280x960
+        // client fits once the decoration height is reserved
+        // (960 + 64 <= 1040 usable), so neither the top nor the bottom
+        // edge is pushed off; a 720p display keeps a full 4:3 window
+        // whose client plus decorations fits the usable height.
         assert_eq!(
             fit_window_size(requested, Some((1920, 1040)), SESSION_MINIMUM_WINDOW_SIZE),
-            (1248, 936)
+            (1280, 960)
         );
         assert_eq!(
             fit_window_size(requested, Some((1280, 680)), SESSION_MINIMUM_WINDOW_SIZE),
-            (816, 612)
+            (821, 616)
         );
+        for usable in [(1920, 1040), (1366, 728), (1280, 680)] {
+            let (_, height) = fit_window_size(requested, Some(usable), SESSION_MINIMUM_WINDOW_SIZE);
+            assert!(
+                height + WINDOW_DECORATION_HEIGHT <= usable.1,
+                "usable {usable:?} client height {height} plus decorations overflows"
+            );
+        }
         assert_eq!(
             fit_window_size(requested, Some((800, 480)), SESSION_MINIMUM_WINDOW_SIZE),
             SESSION_MINIMUM_WINDOW_SIZE

@@ -114,6 +114,59 @@ impl<T: TraceSink> X68kBus<T> {
         }
     }
 
+    /// Feeds transmitted MIDI bytes into the note-on detector.
+    /// Boot warp stops the moment music starts, so the detector
+    /// watches every drained byte, muted or not. Running status and
+    /// SysEx are handled; a note-on with velocity 0 is a note-off.
+    pub(super) fn note_midi_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.midi_parse_in_sysex {
+                if byte == 0xF7 {
+                    self.midi_parse_in_sysex = false;
+                }
+                continue;
+            }
+            if byte >= 0xF8 {
+                continue; // real-time bytes never disturb the parse
+            }
+            if byte & 0x80 != 0 {
+                if byte == 0xF0 {
+                    self.midi_parse_in_sysex = true;
+                    self.midi_parse_status = 0;
+                } else if byte >= 0xF0 {
+                    self.midi_parse_status = 0;
+                } else {
+                    self.midi_parse_status = byte;
+                }
+                self.midi_parse_data_len = 0;
+                continue;
+            }
+            let status = self.midi_parse_status;
+            if status == 0 {
+                continue;
+            }
+            let needed = match status & 0xF0 {
+                0xC0 | 0xD0 => 1,
+                _ => 2,
+            };
+            if (self.midi_parse_data_len as usize) < 2 {
+                self.midi_parse_data[self.midi_parse_data_len as usize] = byte;
+            }
+            self.midi_parse_data_len += 1;
+            if self.midi_parse_data_len >= needed {
+                if status & 0xF0 == 0x90 && self.midi_parse_data[1] > 0 {
+                    self.midi_note_on_pending = true;
+                }
+                self.midi_parse_data_len = 0; // running status continues
+            }
+        }
+    }
+
+    /// Takes whether a MIDI note-on was transmitted since last call.
+    pub fn take_midi_note_on(&mut self) -> bool {
+        std::mem::take(&mut self.midi_note_on_pending)
+    }
+
     /// All-notes-off on the external MIDI sink, if installed.
     pub fn external_midi_panic(&self) {
         if let Some(sink) = self.external_midi.as_ref() {
@@ -239,6 +292,24 @@ mod tests {
         let mut bytes = [0; 32768];
         let length = bus.flush_midi_into(&mut bytes);
         bytes[..length].to_vec()
+    }
+
+    #[test]
+    fn note_on_detector_handles_running_status_sysex_and_velocity_zero() {
+        let mut bus = bus(X68kModel::X68000);
+        // Program change, then a velocity-0 note-on (a note-off):
+        // no music yet.
+        bus.note_midi_bytes(&[0xC0, 0x30, 0x90, 0x40, 0x00]);
+        assert!(!bus.take_midi_note_on());
+        // SysEx payload bytes that look like note-ons are not notes.
+        bus.note_midi_bytes(&[0xF0, 0x41, 0x90, 0x40, 0x7F, 0xF7]);
+        assert!(!bus.take_midi_note_on());
+        // A real note-on, then a running-status second note.
+        bus.note_midi_bytes(&[0x92, 0x3C, 0x64]);
+        assert!(bus.take_midi_note_on());
+        assert!(!bus.take_midi_note_on(), "taken once");
+        bus.note_midi_bytes(&[0x40, 0x64]);
+        assert!(bus.take_midi_note_on(), "running status");
     }
 
     #[test]

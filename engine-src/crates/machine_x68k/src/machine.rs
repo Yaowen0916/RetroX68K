@@ -604,6 +604,22 @@ impl<T: TraceSink> Machine for X68kMachine<T> {
         self.bus.eject_floppy(drive);
     }
 
+    fn take_floppy_attention(&mut self) -> Option<common::FloppyAttention> {
+        self.bus.take_floppy_attention()
+    }
+
+    fn reset_floppy_attention(&mut self) {
+        self.bus.reset_floppy_attention();
+    }
+
+    fn take_midi_note_on(&mut self) -> bool {
+        self.bus.take_midi_note_on()
+    }
+
+    fn disk_activity_count(&self) -> u64 {
+        self.bus.disk_activity_count()
+    }
+
     /// Flushes every mounted floppy to its backing file.
     fn flush_floppies(&mut self) -> Result<(), common::FlushError> {
         self.bus.flush_floppies()

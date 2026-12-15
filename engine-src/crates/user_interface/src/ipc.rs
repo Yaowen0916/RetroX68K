@@ -1,8 +1,9 @@
-//! Host IPC for the RetroX68K mount window: a localhost TCP command
-//! channel that lets the launcher inspect and change the removable media
-//! of the running session (FD1 / FD2 / CD) without touching the game
-//! window. HDD slots are reported but never ejected or replaced while
-//! the guest runs (write-through images would corrupt).
+//! Host IPC for the RetroX68K swap window: a localhost TCP command
+//! channel that lets the launcher inspect the floppy state of the
+//! running session and drive the small swap window when there is no
+//! side bar for the in-engine panel. Only floppy operations exist:
+//! CD/HDD mount/eject answer `err unsupported` (an HDD image is
+//! changed by stopping the game and swapping the file).
 //!
 //! The socket threads never touch the machine. Every authenticated
 //! command line is queued over a channel and executed by the session on
@@ -18,11 +19,34 @@
 //! status                        -> ok<TAB>boot<TAB>fd1<TAB>fd1<TAB><path|->
 //!                                  <TAB>fd2<TAB><path|-><TAB>hdd1<TAB><path|->
 //!                                  <TAB>hdd2<TAB><path|-><TAB>cd<TAB><path|->
-//! mount fd1|fd2|cd <path...>    -> ok mount fd1<TAB><path>
-//! eject fd1|fd2|cd              -> ok eject fd1
-//! mount|eject hdd1|hdd2         -> err hdd-not-removable ...
+//!                                  <TAB>show<TAB><count><TAB>paused<TAB><0|1>
+//!                                  <TAB>fd1idx<TAB><-1|index><TAB>fd1total<TAB><n>
+//!                                  <TAB>fd1next<TAB><path|-><TAB>fd2idx<TAB><-1|index>
+//!                                  <TAB>fd2total<TAB><n><TAB>fd2next<TAB><path|->
+//!                                  <TAB>swap<TAB><count><TAB>swapdrive<TAB><-1|0|1>
+//!                                  <TAB>swapreason<TAB><none|eject|not-ready|missing>
+//!                                  <TAB>autopaused<TAB><0|1>
+//! next fd1|fd2                  -> ok next fd1 (next disk of the shared
+//!                                  list; clears the automatic pause)
+//!                                  or err no-next-disk ...
+//! mount fd1|fd2 <path...>       -> ok mount fd1<TAB><path>
+//! eject fd1|fd2                 -> ok eject fd1
+//! mount|eject|next cd|hdd1|hdd2 -> err unsupported ...
+//! pause                         -> ok pause (manual pause: guest stops,
+//!                                  media flushed, MIDI panic)
+//! resume                        -> ok resume (clears manual + automatic)
+//! resume-auto                   -> ok resume-auto (clears only the
+//!                                  automatic swap pause)
+//! restart                       -> ok restart (hard reset, FD back to
+//!                                  Disk1/Disk2, pauses cleared)
+//! stop                          -> ok stop (ends the session; media
+//!                                  flush on exit)
 //! anything else                 -> err unknown-command ...
 //! ```
+//!
+//! `swap` counts auto-pops (the guest waiting for another disk);
+//! the launcher window shows itself when it changes, highlighting
+//! `swapdrive`. `show` counts explicit show requests (no side bar).
 //!
 //! The server binds 127.0.0.1 on an ephemeral port and writes
 //! `<port> <token>\n` to the port file given with `--ipc-port-file`.
@@ -36,7 +60,7 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -89,6 +113,19 @@ pub(crate) struct IpcServer {
     pub(crate) requests: Receiver<IpcRequest>,
     shutdown: Arc<AtomicBool>,
     port_file: PathBuf,
+    /// Latest status line, refreshed by the session every frame.
+    /// status/ping answer from here on the socket thread, so a long
+    /// guest step or boot warp never makes the mount window wait
+    /// (or falsely report the engine unresponsive).
+    status_snapshot: Arc<Mutex<String>>,
+}
+
+impl IpcServer {
+    pub(crate) fn set_status_snapshot(&self, status: String) {
+        if let Ok(mut slot) = self.status_snapshot.lock() {
+            *slot = status;
+        }
+    }
 }
 
 impl Drop for IpcServer {
@@ -176,9 +213,13 @@ pub(crate) fn start(options: &IpcOptions) -> Option<IpcServer> {
     let (sender, requests) = channel::<IpcRequest>();
     let shutdown = Arc::new(AtomicBool::new(false));
     let accept_shutdown = Arc::clone(&shutdown);
+    let status_snapshot = Arc::new(Mutex::new(String::new()));
+    let accept_snapshot = Arc::clone(&status_snapshot);
     thread::Builder::new()
         .name("retrox68k-ipc-accept".to_owned())
-        .spawn(move || accept_loop(listener, sender, token, accept_shutdown))
+        .spawn(move || {
+            accept_loop(listener, sender, token, accept_shutdown, accept_snapshot)
+        })
         .ok()?;
     info!(
         "IPC: mount window channel on 127.0.0.1:{port} (port file {})",
@@ -188,6 +229,7 @@ pub(crate) fn start(options: &IpcOptions) -> Option<IpcServer> {
         requests,
         shutdown,
         port_file: options.port_file.clone(),
+        status_snapshot,
     })
 }
 
@@ -198,15 +240,25 @@ fn accept_loop(
     sender: Sender<IpcRequest>,
     token: String,
     shutdown: Arc<AtomicBool>,
+    status_snapshot: Arc<Mutex<String>>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
+                // The listener is nonblocking for the accept loop.
+                // On Windows an accepted socket can inherit that
+                // mode: auth (already buffered) reads fine, then the
+                // next read returns WouldBlock before the client has
+                // sent its command and the connection was dropped as
+                // "no connection" (Chang real machine, WSA 0). The
+                // client socket must be plain blocking with timeouts.
+                let _ = stream.set_nonblocking(false);
                 let sender = sender.clone();
                 let token = token.clone();
+                let snapshot = Arc::clone(&status_snapshot);
                 let _ = thread::Builder::new()
                     .name("retrox68k-ipc-client".to_owned())
-                    .spawn(move || serve_client(stream, sender, token));
+                    .spawn(move || serve_client(stream, sender, token, snapshot));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -223,11 +275,23 @@ fn accept_loop(
 /// on EOF, timeout, invalid UTF-8 or an overlong line.
 fn read_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
     let mut line = String::new();
-    let read = reader
-        .by_ref()
-        .take(MAX_LINE_BYTES)
-        .read_line(&mut line)
-        .ok()?;
+    // WouldBlock is not EOF: a nonblocking accepted socket (Windows
+    // inheritance, see accept_loop) or a client that pauses between
+    // auth and its command must be waited out until READ_TIMEOUT,
+    // never treated as a disconnect.
+    let deadline = std::time::Instant::now() + READ_TIMEOUT;
+    let read = loop {
+        match reader.by_ref().take(MAX_LINE_BYTES).read_line(&mut line) {
+            Ok(read) => break read,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    };
     if read == 0 {
         return None;
     }
@@ -243,7 +307,12 @@ fn read_line(reader: &mut BufReader<TcpStream>) -> Option<String> {
 /// Serves one connection: the `auth` line first, then command lines
 /// queued to the session one at a time (the reply is awaited before
 /// the next line is read, so commands stay in order).
-fn serve_client(stream: TcpStream, sender: Sender<IpcRequest>, token: String) {
+fn serve_client(
+    stream: TcpStream,
+    sender: Sender<IpcRequest>,
+    token: String,
+    status_snapshot: Arc<Mutex<String>>,
+) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let Ok(mut writer) = stream.try_clone() else {
@@ -264,6 +333,30 @@ fn serve_client(stream: TcpStream, sender: Sender<IpcRequest>, token: String) {
     while let Some(line) = read_line(&mut reader) {
         if line.is_empty() {
             continue;
+        }
+        // status/ping never queue behind a guest step: answer from
+        // the snapshot the session refreshes every frame.
+        if line == "ping" {
+            if writer.write_all(b"ok pong\n").is_err() {
+                return;
+            }
+            continue;
+        }
+        if line == "status" {
+            let snapshot = status_snapshot
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            if !snapshot.is_empty() {
+                if writer.write_all(snapshot.as_bytes()).is_err()
+                    || writer.write_all(b"\n").is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            // No snapshot yet (session still starting): fall through
+            // to the queue so the first status is the true one.
         }
         let (reply_sender, reply_receiver) = channel::<String>();
         let request = IpcRequest {
@@ -371,6 +464,74 @@ mod tests {
 
         drop(server);
         assert!(!port_file.exists(), "port file removed on drop");
+    }
+
+    #[test]
+    fn delayed_command_after_auth_and_snapshot_status_are_immediate() {
+        let port_file = temp_port_file("delayed");
+        let server = start(&IpcOptions {
+            port_file: port_file.clone(),
+            token: Some("test-token".to_owned()),
+        })
+        .expect("server starts");
+        server.set_status_snapshot(
+            "ok\tboot\thdd1\tfd1\tDisk1.dim\tfd2\tDisk2.dim\thdd1\tgame.hdf\thdd2\thost.hdf\tcd\t-\tshow\t3\tpaused\t0"
+                .to_owned(),
+        );
+        let (mut stream, mut reader, token) = connect(&port_file);
+        stream
+            .write_all(format!("auth {token}\n").as_bytes())
+            .expect("auth");
+        assert_eq!(read_reply(&mut reader), "ok auth");
+        // The real mount child only sends the command after reading
+        // "ok auth"; on Windows this gap hit the nonblocking race.
+        std::thread::sleep(Duration::from_millis(250));
+        let started = std::time::Instant::now();
+        stream.write_all(b"status\n").expect("status");
+        let status = read_reply(&mut reader);
+        assert!(status.contains("show\t3"), "{status}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        stream.write_all(b"ping\n").expect("ping");
+        assert_eq!(read_reply(&mut reader), "ok pong");
+        drop(server);
+    }
+
+    #[test]
+    fn full_mount_command_set_queues_in_order() {
+        let port_file = temp_port_file("commands");
+        let server = start(&IpcOptions {
+            port_file: port_file.clone(),
+            token: Some("test-token".to_owned()),
+        })
+        .expect("server starts");
+        let commands = [
+            "pause",
+            "mount fd1 C:\\GAME\\Disk3.dim",
+            "eject fd2",
+            "mount hdd2 C:\\GAME\\data.hdf",
+            "eject hdd1",
+            "restart",
+            "resume",
+            "stop",
+        ];
+        let (mut stream, mut reader, token) = connect(&port_file);
+        stream
+            .write_all(format!("auth {token}\n").as_bytes())
+            .expect("auth");
+        assert_eq!(read_reply(&mut reader), "ok auth");
+        for command in commands {
+            stream
+                .write_all(format!("{command}\n").as_bytes())
+                .expect("command");
+            let request = server
+                .requests
+                .recv_timeout(Duration::from_secs(5))
+                .expect("queued");
+            assert_eq!(request.line, command);
+            request.reply(format!("ok {command}"));
+            assert_eq!(read_reply(&mut reader), format!("ok {command}"));
+        }
+        drop(server);
     }
 
     #[test]

@@ -33,6 +33,9 @@ struct FrameSource<'a> {
     framebuffer: &'a [u8],
     width: u32,
     height: u32,
+    stride: u32,
+    offset_x: u32,
+    offset_y: u32,
     source_size: [f32; 2],
     crt: bool,
     crt_params: CrtParams,
@@ -340,6 +343,9 @@ impl ModernSdlGpuBackend {
             framebuffer: instructions.framebuffer,
             width,
             height,
+            stride: instructions.stride.max(width),
+            offset_x: instructions.offset_x,
+            offset_y: instructions.offset_y,
             source_size,
             crt: instructions.crt,
             crt_params: instructions.crt_params,
@@ -354,19 +360,34 @@ fn upload_framebuffer(
     copy_pass: &GpuCopyPass<'_>,
     source_frame: &FrameSource,
 ) -> Result<()> {
-    let expected_bytes = (source_frame.width * source_frame.height * 4) as usize;
-    assert!(source_frame.framebuffer.len() >= expected_bytes);
+    let row_bytes = (source_frame.width * 4) as usize;
+    let expected_bytes = row_bytes * source_frame.height as usize;
+    let stride_bytes = (source_frame.stride.max(source_frame.width) * 4) as usize;
+    let start = source_frame.offset_y as usize * stride_bytes
+        + (source_frame.offset_x * 4) as usize;
+    assert!(source_frame.framebuffer.len() >= start + expected_bytes);
 
-    // Map the staging buffer, copy framebuffer bytes, unmap.
+    // Map the staging buffer, copy framebuffer bytes, unmap. Rows are
+    // copied individually so a cropped active picture (stride wider
+    // than the picture, offset into the frame) uploads packed.
     let ptr = resources
         .device
         .map_transfer_buffer(&resources.transfer_buffer, true)
         .context("SDL_MapGPUTransferBuffer failed")?;
     // Safety: ptr points to at least expected_bytes of writable memory inside
-    // a transfer buffer sized for the largest configured target; framebuffer
-    // slice covers at least expected_bytes from its start.
+    // a transfer buffer sized for the largest configured target; each source
+    // row lies inside the framebuffer slice checked above.
     unsafe {
-        std::ptr::copy_nonoverlapping(source_frame.framebuffer.as_ptr(), ptr, expected_bytes);
+        for row in 0..source_frame.height as usize {
+            std::ptr::copy_nonoverlapping(
+                source_frame
+                    .framebuffer
+                    .as_ptr()
+                    .add(start + row * stride_bytes),
+                ptr.add(row * row_bytes),
+                row_bytes,
+            );
+        }
     }
     resources
         .device

@@ -45,25 +45,23 @@ impl Session {
                     self.handle_gui_event(gui_event, host);
                 }
             }
-            // The non-modal bezel takes pointer motion and left clicks in
-            // its bars or drawer; they never reach the guest mouse. The
+            // The mount panel takes pointer motion and left clicks in
+            // the right side bar; they never reach the guest mouse. The
             // game area and the physical keyboard are untouched.
             Event::MouseMotion { x, y, .. }
-                if self.overlay.is_none() && self.virtual_keyboard_mouse_motion(*x, *y, host) => {}
+                if self.overlay.is_none() && self.mount_bezel_mouse_motion(*x, *y, host) => {}
             Event::MouseButtonDown {
                 mouse_btn: MouseButton::Left,
                 x,
                 y,
                 ..
-            } if self.overlay.is_none()
-                && self.virtual_keyboard_mouse_button(*x, *y, true, host) => {}
+            } if self.overlay.is_none() && self.mount_bezel_mouse_button(*x, *y, true, host) => {}
             Event::MouseButtonUp {
                 mouse_btn: MouseButton::Left,
                 x,
                 y,
                 ..
-            } if self.overlay.is_none()
-                && self.virtual_keyboard_mouse_button(*x, *y, false, host) => {}
+            } if self.overlay.is_none() && self.mount_bezel_mouse_button(*x, *y, false, host) => {}
             Event::MouseMotion { xrel, yrel, .. } if self.mouse_capture_active() => {
                 self.mouse_dx += xrel;
                 self.mouse_dy += yrel;
@@ -122,6 +120,11 @@ impl Session {
             self.handle_overlay_key(scancode, keymod, repeat, host);
             return;
         }
+        if !repeat {
+            // The player is interacting: boot warp stops and stays
+            // off briefly instead of fighting the key press.
+            self.note_user_input_during_warp(host);
+        }
         // Alt+Enter toggles fullscreen, as in RetroDOS; Right Ctrl+Enter
         // does the same. F11 is never claimed: it is the guest XF1 key.
         // The Alt press itself already reached the guest as its own key.
@@ -179,7 +182,10 @@ impl Session {
         if self.overlay.is_some() && !hotkey.works_over_overlay() {
             return;
         }
-        let media = matches!(hotkey, Hotkey::Media(_));
+        // Media/mount hotkeys are legacy only (window operations
+        // need no Ctrl and are not taught in help), but they still
+        // work when pressed.
+        let media = matches!(hotkey, Hotkey::Media(_) | Hotkey::MountWindow);
         if !media && !hotkey.available(&self.hotkey_features(host)) {
             info!("The hotkey {hotkey:?} does nothing on this machine");
             return;
@@ -198,7 +204,7 @@ impl Session {
             Hotkey::Media(drive) => self.media_hotkey(drive, host),
             Hotkey::QuickSave => self.quick_save(),
             Hotkey::QuickLoad => self.quick_load(host),
-            Hotkey::VirtualKeyboard => self.toggle_virtual_keyboard(host),
+            Hotkey::MountWindow => self.toggle_mount_bezel(host),
         }
     }
 
@@ -288,6 +294,9 @@ impl Session {
         pressed: bool,
         host: &mut Host,
     ) {
+        if pressed {
+            self.note_user_input_during_warp(host);
+        }
         let Some(slot) = host.gamepad_slot(which) else {
             return;
         };

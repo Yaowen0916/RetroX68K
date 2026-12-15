@@ -320,6 +320,7 @@ impl Shell {
     /// Runs the session loop. The audio engine paces the loop. The loop ends
     /// when the application quits, the session ends or no session exists.
     fn run_session_loop(&mut self, event_pump: &mut EventPump) {
+        let mut was_host_paused = false;
         'running: loop {
             if self.should_quit || self.session_ending() {
                 break;
@@ -340,13 +341,32 @@ impl Shell {
             session.guarded(|session| session.run_frame(host));
             self.busy_duration += busy_start.elapsed();
 
+            // Disk-swap detector: a guest waiting for another disk
+            // pops the swap surface up and auto-pauses, before the
+            // IPC status snapshot below reports it.
+            session.guarded(|session| session.poll_floppy_attention(host));
             // Mount-window IPC commands execute here, on the session
             // loop between frames; the socket threads only queue them.
             session.guarded(|session| session.poll_ipc());
+            // Host pause/restart from the mount window or bezel:
+            // audio follows the pause, restart re-creates the machine
+            // with the HDD images redefined while paused.
+            if session.host_paused() {
+                host.audio_engine.pause();
+            } else if was_host_paused {
+                host.audio_engine.reset_buffer();
+                host.audio_engine.resume();
+            }
+            was_host_paused = session.host_paused();
+            if session.take_restart_requested() {
+                session.guarded(|session| session.hard_reset(host));
+                host.audio_engine.reset_buffer();
+                host.audio_engine.resume();
+            }
             session.guarded(|session| session.update_overlay(host));
-            // The non-modal bezel ticks and redraws beside the running
-            // game; it never pauses the emulation above.
-            session.guarded(|session| session.update_virtual_keyboard(host));
+            // The mount panel redraws beside the running game; it
+            // never pauses the emulation above.
+            session.guarded(|session| session.update_mount_bezel(host));
             if session.exit().is_some() {
                 break;
             }
@@ -401,7 +421,7 @@ impl Shell {
             } => {
                 host.update_gui_window();
                 if let Some(session) = self.session.as_mut() {
-                    session.guarded(|session| session.virtual_keyboard_mark_dirty());
+                    session.guarded(|session| session.mount_bezel_mark_dirty());
                 }
                 self.window_changed();
             }
@@ -519,10 +539,10 @@ impl Shell {
 }
 
 /// Renders the frame of `session`, and the GUI scene over it while an
-/// overlay of the session is open or the virtual keyboard bezel is shown.
+/// overlay of the session is open or the mount panel is shown.
 /// A panic while reading the frame ends the session.
 fn render_session_frame(session: &mut Session, host: &mut Host) {
-    let overlay_shown = session.overlay_open() || session.virtual_keyboard_shown(host);
+    let overlay_shown = session.overlay_open() || session.mount_bezel_shown(host);
     let result = match session.render_instructions() {
         Ok(instructions) => {
             let overlay = if overlay_shown {

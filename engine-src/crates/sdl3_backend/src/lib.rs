@@ -34,7 +34,7 @@ pub type Result<T> = common::Result<T>;
 /// RetroDOS and RetroPC98 (Chang, 2026-12-15). Fullscreen 1920x1080
 /// shows it as the two 240-pixel bars beside the central 1440x1080
 /// 4:3 picture, and a window dragged wider than 4:3 shows it on the
-/// sides too. The virtual-keyboard bezel paints its side strips the
+/// sides too. The mount panel paints its side strip the
 /// same color (`BEZEL_FILL` in `user_interface`), so toggling the
 /// bezel never changes the bar color. Black remains only inside the
 /// picture rectangle, where CRT curvature corners fall outside the
@@ -62,6 +62,14 @@ pub struct RenderInstructions<'a> {
     pub width: u32,
     /// Active output height in pixels.
     pub height: u32,
+    /// Framebuffer row stride in pixels (>= width; larger when the
+    /// active picture is cropped out of a wider frame, RetroX68K
+    /// black-border crop).
+    pub stride: u32,
+    /// Left edge of the active picture inside the framebuffer.
+    pub offset_x: u32,
+    /// Top edge of the active picture inside the framebuffer.
+    pub offset_y: u32,
     /// Whether the CRT upscale effect is enabled.
     pub crt: bool,
     /// Parameters of the CRT effect. Only meaningful when `crt` is set.

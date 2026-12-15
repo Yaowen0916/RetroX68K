@@ -23,9 +23,6 @@ impl Session {
     /// held joystick and mouse buttons of the machine. An open overlay gives
     /// way to `overlay` and the pause continues.
     pub(super) fn open_overlay(&mut self, overlay: SessionOverlay, host: &mut Host) {
-        // A bezel key held by the mouse must not stick when its release
-        // lands in the overlay. Toggled OPT modifiers stay held.
-        self.virtual_keyboard_release_momentary();
         if self.overlay.is_none() {
             self.set_fast_forward(false, host);
             host.audio_engine.pause();
@@ -58,10 +55,10 @@ impl Session {
             gui.stop_text_input(Some(&host.window));
             gui.gamepad.clear();
         }
-        // The bezel scene was overwritten by the overlay; draw it again.
-        self.virtual_keyboard_mark_dirty();
+        // The side-bar scene was overwritten by the overlay; draw it again.
+        self.mount_bezel_mark_dirty();
         if self.mouse_captured
-            && !self.virtual_keyboard.capture_suspended
+            && !self.mount_bezel.capture_suspended
             && let Err(error) = host.window.set_relative_mouse_mode(true)
         {
             warn!("Failed to restore the relative mouse mode: {error}");

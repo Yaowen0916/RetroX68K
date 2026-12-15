@@ -148,7 +148,7 @@ external + SC-8850，roms/x68k/ 放自備 ROM。
 不假啟動）。三款 INTAKE 報告在 `~/workspace/x68k-*/INTAKE.md`。
 
 1. **Info/GAME/GameDB**：`ABURNER2_X68K`（10MB SASI、滑鼠、FM 無 MIDI）、
-   `BUBBLE_BOBBLE_X68K`（10MB SASI、雙人、FM 無 MIDI、虛擬鍵盤開）、
+   `BUBBLE_BOBBLE_X68K`（10MB SASI、雙人、FM 無 MIDI）、
    `GAROU_SP_X68K`（20MB SASI、SC-55 MIDI、MD 6 鍵）Info 條目 +
    GAME placeholder（只放說明，不含 HDF）；GameDB 入庫 3 筆
    （external/intake，validate PASS 37 筆，F1 產生器同步）。
