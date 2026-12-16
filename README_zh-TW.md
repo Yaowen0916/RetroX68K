@@ -1,6 +1,6 @@
-# RetroX68K
+# RetroX68K EMU
 
-引擎是 **neetandev/neetan 的 fork**，感謝 neetandev。本程式不含 ROM 或遊戲，全部自備。
+這是**模擬器**（neetandev/neetan fork 套皮 UI），不是 recomp；RetroDOS 才是 recomp。感謝 neetandev。本程式不含 ROM 或遊戲，全部自備。
 
 ## 放檔案
 

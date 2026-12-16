@@ -2668,13 +2668,13 @@ static void rx_paint_main(HWND h) {
     rx_fill(dc, &header, g_br_header);
     RECT footer = {0, rc.bottom - 42, rc.right, rc.bottom};
     rx_fill(dc, &footer, g_br_header);
-    rx_draw_text(dc, L"RetroX68K", (RECT){28, 8, 220, 50}, RX_GOLD,
+    rx_draw_text(dc, L"RetroX68K EMU", (RECT){28, 8, 300, 50}, RX_GOLD,
                  g_font_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     rx_draw_text(dc,
                  rx_tr(L"neetan fork · 感謝 neetandev",
                        L"neetan fork · thanks to neetandev",
                        L"neetan fork · neetandev に感謝"),
-                 (RECT){218, 24, 520, 50}, RX_MUTED, g_font_sub,
+                 (RECT){268, 24, 570, 50}, RX_MUTED, g_font_sub,
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     wchar_t right[128];
     /* Language lives here (top-right告知) + F3; F2 has no language
@@ -3158,8 +3158,7 @@ static void rx_launch(void) {
     if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, wdir, &si, &pi)) {
         static wchar_t msg[RX_COMMAND + 512];
-        _snwprintf(msg, RX_COMMAND + 512, L"啟動失敗（錯誤 %lu）：\n%s",
-                   GetLastError(), wcmd);
+        _snwprintf(msg, RX_COMMAND + 512, L"啟動失敗（錯誤 %lu）。", GetLastError());
         MessageBoxW(g_main, msg, L"RetroX68K", MB_ICONERROR);
         return;
     }
@@ -3249,7 +3248,7 @@ static void rx_launch(void) {
             } else if (g_main) {
                 EnableWindow(g_main, TRUE);
             }
-            if (hdi_writeback && (!wok || changed)) {
+            if (hdi_writeback && !wok) {
                 static wchar_t wmsg[8192];
                 rx_wide(hd_report, wmsg, 8192);
                 MessageBoxW(g_main, wmsg, L"RetroX68K HDD",
@@ -3865,13 +3864,7 @@ static void rx_mw_minimize(void) {
     }
 }
 static void rx_mw_restart(void) {
-    int answer = MessageBoxW(g_mw,
-        rx_tr(L"重啟系統？\r\n\r\n引擎會寫回媒體、重新開機。目前進度畫面不會保留（請先在遊戲內存檔）。",
-              L"Restart the system?\r\n\r\nMedia flush, then reboot. The current screen is not kept (save in game first).",
-              L"システムを再起動しますか？\r\n\r\nメディアを書き戻して再起動します。現在の画面は保持されません。"),
-        rx_tr(L"重啟 Restart", L"Restart", L"再起動 Restart"),
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    if (answer != IDYES) return;
+    /* No confirm (Chang 2026-12-16): the button click is the intent. */
     char reply[8192];
     if (!rx_mw_ipc("restart", reply, sizeof reply) ||
         strncmp(reply, "ok", 2) != 0)
@@ -3882,13 +3875,7 @@ static void rx_mw_restart(void) {
    own quit, media flush on exit). Never TerminateProcess. */
 static void rx_mw_stop(void) {
     if (g_mw_stopping) return;
-    int answer = MessageBoxW(g_mw,
-        rx_tr(L"停機（結束遊戲）？\r\n\r\n請先確認已在遊戲內存檔。引擎會寫回媒體後結束、回選單。\r\n\r\n這不是暫停，結束後不能回到目前進度畫面。",
-              L"Stop (exit the game)?\r\n\r\nMake sure you have saved in game first. The engine flushes media and exits to the menu.\r\n\r\nThis is not a pause; you cannot return to the current screen afterwards.",
-              L"停止（ゲーム終了）しますか？\r\n\r\n先にゲーム内でセーブしてください。エンジンはメディアを書き戻して終了し、メニューに戻ります。\r\n\r\nこれは一時停止ではありません。"),
-        rx_tr(L"停機（結束遊戲）", L"Stop (exit game)", L"停止（ゲーム終了）"),
-        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-    if (answer != IDYES) return;
+    /* No confirm: stop button click is the intent. */
     char reply[8192];
     if (!rx_mw_ipc("stop", reply, sizeof reply) ||
         strncmp(reply, "ok", 2) != 0) {
@@ -4131,7 +4118,7 @@ static void rx_fit_dialog(int want_w, int want_h, int *x, int *y,
 }
 static const wchar_t *rx_help_text(void) {
     return rx_tr(
-    L"RetroX68K — neetan fork，感謝 neetandev。本程式不含 ROM 或遊戲，全部自備。\r\n\r\n"
+    L"RetroX68K EMU 是模擬器（neetan fork 套皮 UI），不是 recomp。感謝 neetandev；不含 ROM 或遊戲，全部自備。\r\n\r\n"
     L"選單：↑↓ 選擇、Enter 啟動、F1 說明、F2 設定、F3 語言、F5 重新掃描、Esc 離開。\r\n"
     L"遊戲放 GAME\\<代號>\\（軟碟或 .hdf）；BIOS 放 engines\\roms\\x68k\\；MT-32 ROM 放 engines\\roms\\mt32\\。\r\n\r\n"
     L"操作：手把方向 + A/B（鍵盤方向鍵 + Z/X）；Alt+Enter 全螢幕。\r\n"
@@ -4139,7 +4126,7 @@ static const wchar_t *rx_help_text(void) {
     L"開機加速預設開（F2 可改）。\r\n"
     L"惡魔城音源：3 = SC-8850、2 = MT-32。\r\n"
     L"MIDI 與濾鏡在 F2 設定。",
-    L"RetroX68K - a neetan fork, thanks to neetandev. No ROMs or games are included; bring your own.\r\n\r\n"
+    L"RetroX68K EMU is an emulator (neetan fork with a launcher UI), not a recomp. Thanks to neetandev; no ROMs or games included, bring your own.\r\n\r\n"
     L"Menu: Up/Down select, Enter start, F1 help, F2 settings, F3 language, F5 rescan, Esc quit.\r\n"
     L"Games go in GAME\\<CODE>\\ (floppies or .hdf); BIOS in engines\\roms\\x68k\\; MT-32 ROMs in engines\\roms\\mt32\\.\r\n\r\n"
     L"In game: pad direction + A/B (keyboard arrows + Z/X); Alt+Enter fullscreen.\r\n"
@@ -4147,7 +4134,7 @@ static const wchar_t *rx_help_text(void) {
     L"Boot acceleration is on by default (change it in F2).\r\n"
     L"Dracula sound menu: 3 = SC-8850, 2 = MT-32.\r\n"
     L"MIDI and filters are in F2.",
-    L"RetroX68K — neetan fork、neetandev に感謝。ROM・ゲームは含まれず、すべて自備です。\r\n\r\n"
+    L"RetroX68K EMU はエミュレータ（neetan fork の UI）で、recomp ではありません。neetandev に感謝。ROM・ゲームは含まれず、すべて自備です。\r\n\r\n"
     L"メニュー：↑↓選択、Enter開始、F1ヘルプ、F2設定、F3言語、F5再スキャン、Esc終了。\r\n"
     L"ゲームは GAME\\<CODE>\\（フロッピーまたは .hdf）、BIOSは engines\\roms\\x68k\\、MT-32 ROMは engines\\roms\\mt32\\ へ。\r\n\r\n"
     L"操作：パッド方向 + A/B（キーボードは方向キー + Z/X）。Alt+Enter全画面。\r\n"
@@ -4166,7 +4153,7 @@ static LRESULT CALLBACK rx_f1_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         rx_fill(dc, &rc, g_br_bg);
         RECT header = {0, 0, rc.right, 48};
         rx_fill(dc, &header, g_br_header);
-        rx_draw_text(dc, rx_tr(L"RetroX68K 說明（F1）", L"RetroX68K Help (F1)", L"RetroX68K ヘルプ（F1）"),
+        rx_draw_text(dc, rx_tr(L"RetroX68K EMU 說明（F1）", L"RetroX68K EMU Help (F1)", L"RetroX68K EMU ヘルプ（F1）"),
                      (RECT){24, 6, rc.right - 24, 42}, RX_GOLD,
                      g_font_f2_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         rx_draw_text(dc, rx_tr(L"按 Esc / F1 返回選單，↑↓ / 滾輪捲動", L"Esc / F1 back to menu, Up/Down / wheel scroll", L"Esc / F1でメニューへ、↑↓/ホイールスクロール"),
@@ -4217,7 +4204,7 @@ static void rx_help(void) {
     int fx, fy, fw, fh;
     rx_fit_dialog(920, 668, &fx, &fy, &fw, &fh); /* DOS F2 card 920x668 */
     g_f1 = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RetroX68KF1",
-        rx_tr(L"RetroX68K 說明（F1）", L"RetroX68K Help (F1)", L"RetroX68K ヘルプ（F1）"),
+        rx_tr(L"RetroX68K EMU 說明（F1）", L"RetroX68K EMU Help (F1)", L"RetroX68K EMU ヘルプ（F1）"),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
         fx, fy, fw, fh, g_main, NULL,
         GetModuleHandleW(NULL), NULL);
@@ -4725,7 +4712,7 @@ static LRESULT CALLBACK rx_f2_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_f2_save = g_f2_cancel = NULL;
         g_f2_scroll_y = 0;
         rx_refresh_buttons();
-        SetWindowTextW(g_main, L"RetroX68K — neetan fork");
+        SetWindowTextW(g_main, L"RetroX68K EMU — neetan fork");
         rx_refresh_detail();
         return 0;
     }
@@ -5230,7 +5217,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     RegisterClassW(&cc);
     RECT main_rect = {0, 0, 1280, 800}; /* DOS client size */
     AdjustWindowRect(&main_rect, WS_OVERLAPPEDWINDOW, FALSE);
-    g_main = CreateWindowW(L"RetroX68KMain", L"RetroX68K — neetan fork",
+    g_main = CreateWindowW(L"RetroX68KMain", L"RetroX68K EMU — neetan fork",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         main_rect.right - main_rect.left,
         main_rect.bottom - main_rect.top, NULL, NULL, inst, NULL);

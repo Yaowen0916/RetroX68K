@@ -1,4 +1,7 @@
-# RetroX68K
+# RetroX68K EMU
+
+RetroX68K EMU is an emulator (neetan fork with a launcher UI), not a recomp.
+RetroDOS recomp is the recompilation project; this one is clearly marked EMU.
 
 X68000 preservation launcher for Windows: one menu, per-game disk/HDF
 mounting, external MIDI output (e.g. SC-8850), an MT-32 option, and
