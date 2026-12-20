@@ -31,7 +31,7 @@ GUI overlay 只認 1P，鍵盤 fallback 只餵 1P（2P 無鍵盤 fallback）。
 多數遊戲只讀其一，不衝突；若某遊戲同時讀兩邊，改接手把或用
 `key.<HostKey> = <MachineKey>` 在 `engines/config/x68k.conf` 重映射。
 
-X68000 特殊鍵：XF1–XF5 在主機鍵盤 **F11–F15** 位置（XF1 = F11）。
+X68000 特殊鍵：XF2–XF5 在主機鍵盤 **F12–F15** 位置；**XF1 就是 F11**（殼選單改 Ctrl+Tab，見下）。
 
 ## 引擎快捷鍵（右 Ctrl 為修飾鍵，左 Ctrl 歸遊戲）
 
@@ -40,11 +40,12 @@ X68000 特殊鍵：XF1–XF5 在主機鍵盤 **F11–F15** 位置（XF1 = F11）
 | 右Ctrl+Enter / Alt+Enter | 全螢幕切換 |
 | 右Ctrl+M | 滑鼠捕捉開/關（滑鼠遊戲啟動自動捕捉，見下） |
 | 右Ctrl+H | 快捷鍵清單 |
-| 右Ctrl+1 / 2 | 軟碟機 1 / 2 選碟 |
+| 右Ctrl+1 / 2 | 軟碟機 1 / 2 直接換下一片（備用；平常走 殼 DISK 頁） |
 | 右Ctrl+3 | SCSI CD-ROM 選碟（SUPER/XVI 預留，未實測） |
 | 右Ctrl+5 / 9 | Quick save / load（記憶體快照，關閉即失） |
 | 右Ctrl+R | Hard reset |
 | 右Ctrl+F（按住） | 8 倍速快進（放開恢復；快進期間音訊/MIDI 靜音） |
+| 右Ctrl+K | 虛擬日文鍵盤邊條顯示/隱藏（F2 開啟時） |
 | 右Ctrl+C | CRT 濾鏡開/關 |
 | 右Ctrl+S | 縮放循環 nearest（Original）/ bilinear / pixelart |
 | 右Ctrl+Esc | 離開引擎 |
@@ -53,15 +54,19 @@ X68000 特殊鍵：XF1–XF5 在主機鍵盤 **F11–F15** 位置（XF1 = F11）
 `crt`（預設 `crt`）；Info `Filter=` 可逐款覆寫。CRT 的掃描線、曲率、
 磷光罩、輝光、暗角在 F2 下方五列調整。
 
-F11 是 XF1（遊戲鍵），不是 RetroDOS 濾鏡；F12 無金手指。
+遊戲中 **Ctrl+Tab 開殼選單**（英文 VIDEO／SOUND／CONTROL／DISK／CHEAT，上下選、左右調、Enter 確認、Ctrl+Tab／Esc 關，手把方向與肩鍵也可操作）：VIDEO 即時調 CRT／縮放／掃描線／曲率／遮罩／輝光／暗角／全螢幕（永久預設仍在啟動器 F2）；SOUND 音量（FM/ADPCM）／靜音，外接 MIDI 音量在音源機上調；CONTROL 死區／A-B 交換／鍵盤 fallback／滑鼠捕捉＋搖桿與按鍵對應表，SOUND 與 CONTROL 存 `engines\retrox68k-shell.ini` 下次沿用；DISK 看 FD1／FD2 目前片（第幾片／共幾片）與下一片，Next Disk／Eject 兩台各自，左右或 Enter 執行、滑鼠可點，沒片／沒有下一片會直接寫在列上；CHEAT 無內建金手指（選單裡有寫），有 Quick Save／Load、Send XF1、Hard Reset。**F11 = XF1**（遊戲鍵）；F12 是 XF2，無金手指。
 
 ## 換片與 HDD（不用先找 HDD 才能玩惡魔城）
 
 - 惡魔城 Disk1/Disk2 由啟動器分別掛 `--fdd1` / `--fdd2`，兩片同時在線，
   **不需換片，HDD 不是必需品**。
 - 3 片以上：Disk1/Disk2 先掛 FDD1/FDD2，Disk3+ 同時註冊到兩台磁碟機的
-  換片清單。遊戲提示換片時按 **右Ctrl+1**（FDD1）或 **右Ctrl+2**（FDD2）
-  開選碟畫面，選需要的 Disk3+。
+  換片清單。遊戲等換片時 殼會自動打開到 **DISK 頁**（該台的
+  Next Disk 列已選好），按 Enter／左右換片就回遊戲，不用右Ctrl、
+  不彈第二個小窗；Esc 關掉是不換片繼續（遊戲還在等的話過一會會再打開）。
+  自己想換片時按 **Ctrl+Tab → DISK**。只顯示文字等按鍵的提示偵測不到，
+  那時自己按 Ctrl+Tab 到 DISK 頁。掛載小窗預設縮小常駐、不展開（F2 可選啟動時展開，
+  暫停／重啟／停機在那；GUI 字型載入失敗時換片提示才會回到小窗／右邊條）。
 - 可選 HDD：`.hdf` 放 `GAME\<代號>\` 自動掛 `--hdd1`（第二顆 `--hdd2`），
   或在 `Info\<代號>.ini` 寫 `Hdd=檔名.hdf`。
 - MiSTer / DE10 的 X68000 `.hdf` 是 **SASI** headerless raw：預設測試
@@ -104,7 +109,7 @@ F11 是 XF1（遊戲鍵），不是 RetroDOS 濾鏡；F12 無金手指。
   `MT32_CONTROL.ROM`+`MT32_PCM.ROM` 放 `engines\roms\mt32\`）時選這個，
   原生 MT-32 音色；external 時選 2 只是 SC-8850 近似。
 - 選 1：FM，不經 MIDI，SC-8850 不會響（驗證 MIDI 時不要選錯）。
-- 隱藏 GM：音源選單同時按 **F11（XF1）+ G** 啟用 GM 編曲。
+- 隱藏 GM：音源選單按住 **F11（XF1）再按 G** 啟用 GM 編曲（或 殼選單 CHEAT 頁 Send XF1）。
 - 前提（external）：啟動指令含 `--midi external --midi-device "USB MIDI"`；
   mt32 時為 `--midi mt32 --mt32-roms engines\roms\mt32`，缺 ROM 不啟動
   （RetroX68K 啟動器預設已帶），log 應印
@@ -122,6 +127,31 @@ F11 是 XF1（遊戲鍵），不是 RetroDOS 濾鏡；F12 無金手指。
 4. SC-8850 USB-MIDI 接好開機，Xbox 手把先接上再啟動
 5. RetroX68K.exe → Enter → 音源選單選 **3** → SC-8850 出聲即驗收
 
+## 虛擬日文鍵盤（2026-12-14 引擎邊條完成，未實機驗證）
+
+- F2 勾選「虛擬日文鍵盤」全域預設（預設關，不是每個遊戲都需要），
+  或 `Info\<代號>.ini` 寫 `VirtualKeyboard=on|off` 逐款覆寫；
+  launcher 傳 `--virtual-keyboard on|off` 給引擎。
+- 開啟時金手指停用（X68K 目前無金手指；Ctrl+Tab 是殼選單、F11 是
+  guest XF1、F12 是 XF2）。Alt+Enter／右Ctrl+Enter 全螢幕保留。
+- 邊條啟動當下就存在（開機組合鍵可點），**非模態**：遊戲不暫停、
+  實體鍵盤與手把照常。右Ctrl+K 顯示/隱藏，隱藏時放開所有黏住的鍵
+  （鎖定鍵 host 高亮保留，不假裝 guest LED 同步）。
+- 全螢幕 1920x1080：左右黑邊各 240px，遊戲 1440x1080 不被遮；
+  左邊 XF1-XF5（較大列）→OPT.1/2→BREAK/HELP/COPY/UNDO/CLR，
+  右邊 HOME/INS/DEL/ROLLup/ROLLdn/全角/ひらがな/かな/ローマ字/
+  コード入力/記号入力/登録（標籤 ASCII：ZEN/HIRA/KANA/ROMAJI/
+  CODE/KIGOU/TOUROKU）。視窗 4:3 無側邊空間時改底部兩列抽屜
+  overlay（會遮住畫面底部約 88px；全螢幕才有真邊條）。
+- 操作：一般鍵按下即送、放開即放（XF 可按住跳/劍），短點保底
+  100ms 自按下起算；OPT.1/2 點一下黏住、再點放開；鎖定鍵點按
+  切換 host 高亮。邊條點擊不轉發 guest 滑鼠；邊條顯示時相對滑鼠
+  捕捉暫停、OS 游標顯示，隱藏時還原捕捉。邊條顯示中按右Ctrl+M
+  可重新捕捉給 guest 滑鼠遊戲，此時邊條點不到，右Ctrl+K 隱藏再
+  顯示會再次暫停捕捉。
+- 未驗：真 Windows 全螢幕手感與縮放（DPI）、SC-8850 實機、
+  惡魔城開機選單 XF1+G 隱藏 GM 組合、GUI 字型缺失時邊條不顯示
+  （log 會明說）。軟重置 Ctrl+OPT.1+DEL 刻意不做邊條按鈕。
 
 
 ## CAPCOM 6／MD 6 鍵手把（Joypad=capcom6 快打旋風II'；md6 餓狼傳說 Special）
@@ -141,7 +171,7 @@ START=Start、MODE=Back。預設 `2button` 一般兩鍵不變；
 | 代號 | 媒體 | 操作 | 音源 |
 |---|---|---|---|
 | ABURNER2_X68K | 10MB SASI HDF，純 HDD 開機 | **滑鼠類比**（啟動自動捕捉，左鍵射擊）；數位搖桿/鍵盤不能移動 | FM+ADPCM，MidiMode=off |
-| BUBBLE_BOBBLE_X68K | 10MB SASI HDF，純 HDD 開機 | 雙手把 1P/2P | FM+ADPCM，MidiMode=off |
+| BUBBLE_BOBBLE_X68K | 10MB SASI HDF，純 HDD 開機 | 雙手把 1P/2P；虛擬鍵盤開（OPT.1 隱藏模式） | FM+ADPCM，MidiMode=off |
 | GAROU_SP_X68K | 20MB SASI HDF，純 HDD 開機 | MD 6 鍵（Joypad=md6）+ 雙手把 VS | SC-55 MIDI external，遊戲內選 SC-55 |
 | SF2CE_X68K | 10MB SASI HDF，純 HDD 開機 | MD 6 鍵（Joypad=md6）+ 雙手把 VS | GM Level 1 MIDI external，遊戲內選 MIDI |
 

@@ -126,8 +126,29 @@ impl Session {
             self.note_user_input_during_warp(host);
         }
         // Alt+Enter toggles fullscreen, as in RetroDOS; Right Ctrl+Enter
-        // does the same. F11 is never claimed: it is the guest XF1 key.
-        // The Alt press itself already reached the guest as its own key.
+        // does the same. Ctrl+Tab opens the shell menu
+        // (VIDEO / SOUND / CONTROL / DISK / CHEAT, Chang 2026-12-20).
+        // F11 is NOT claimed: some games use it, and it reaches the
+        // guest as its XF1 key exactly as before. Plain Tab still
+        // reaches the guest (or fast-forwards in LoadAccel::Manual).
+        // Key repeats are swallowed too, so holding Ctrl+Tab down
+        // never toggles the shell over and over.
+        let shell_key = scancode == Some(Scancode::Tab)
+            && keymod.ctrl()
+            && !keymod.shift()
+            && !keymod.alt();
+        if shell_key {
+            if !repeat {
+                if scancode == Some(Scancode::Tab) {
+                    // The matching Tab release is swallowed as well
+                    // (see handle_key_up), so the guest never sees a
+                    // Tab press or release for the shell key.
+                    self.shell_tab_held = true;
+                }
+                self.shell_hotkey(host);
+            }
+            return;
+        }
         // LoadAccel::Manual: hold Tab to fast-forward (audio/MIDI
         // muted by set_fast_forward). Tab is claimed only in this
         // mode, so Human68k typing keeps Tab in every other mode.
@@ -223,6 +244,13 @@ impl Session {
     /// Handles a key release: stops fast forward and releases the key on the
     /// machine keyboard and the keyboard joystick.
     fn handle_key_up(&mut self, scancode: Option<Scancode>, repeat: bool, host: &mut Host) {
+        // The release of a Ctrl+Tab shell press belongs to the shell,
+        // not the guest: closing the shell with Ctrl+Tab must not send
+        // a stray Tab release into the game.
+        if scancode == Some(Scancode::Tab) && self.shell_tab_held {
+            self.shell_tab_held = false;
+            return;
+        }
         let fast_forward_released = scancode == Some(Hotkey::FastForward.scancode())
             || scancode == Some(Scancode::RCtrl)
             || (self.tab_fast_forward && scancode == Some(Scancode::Tab));
@@ -268,6 +296,21 @@ impl Session {
         };
         if !repeat && keymod.alt() && scancode == Scancode::Return {
             host.set_fullscreen(!host.fullscreen);
+            return;
+        }
+        // Ctrl+Tab toggles the shell over any overlay (and closes
+        // it). Repeats are swallowed so holding the keys down does
+        // not flicker the shell open and closed. F11 is left to the
+        // guest (XF1) even while an overlay is open.
+        let shell_key =
+            scancode == Scancode::Tab && keymod.ctrl() && !keymod.shift() && !keymod.alt();
+        if shell_key {
+            if !repeat {
+                if scancode == Scancode::Tab {
+                    self.shell_tab_held = true;
+                }
+                self.shell_hotkey(host);
+            }
             return;
         }
         if keymod.rctrl() {

@@ -1,7 +1,9 @@
 //! Host IPC for the RetroX68K swap window: a localhost TCP command
 //! channel that lets the launcher inspect the floppy state of the
-//! running session and drive the small swap window when there is no
-//! side bar for the in-engine panel. Only floppy operations exist:
+//! running session and drive the small swap window. That window is
+//! a fallback now: a needed swap opens the F11 shell DISK page
+//! inside the engine, and the window only pops up when the GUI
+//! cannot draw the shell. Only floppy operations exist:
 //! CD/HDD mount/eject answer `err unsupported` (an HDD image is
 //! changed by stopping the game and swapping the file).
 //!
@@ -44,9 +46,12 @@
 //! anything else                 -> err unknown-command ...
 //! ```
 //!
-//! `swap` counts auto-pops (the guest waiting for another disk);
-//! the launcher window shows itself when it changes, highlighting
-//! `swapdrive`. `show` counts explicit show requests (no side bar).
+//! `swap` counts fallback auto-pops (the guest waiting for another
+//! disk while the GUI cannot draw the F11 shell DISK page); the
+//! launcher window shows itself when it changes, highlighting
+//! `swapdrive`. A swap the shell DISK page handles does not count,
+//! so the window stays down. `show` counts explicit show requests
+//! (no GUI, no side bar).
 //!
 //! The server binds 127.0.0.1 on an ephemeral port and writes
 //! `<port> <token>\n` to the port file given with `--ipc-port-file`.
@@ -217,9 +222,7 @@ pub(crate) fn start(options: &IpcOptions) -> Option<IpcServer> {
     let accept_snapshot = Arc::clone(&status_snapshot);
     thread::Builder::new()
         .name("retrox68k-ipc-accept".to_owned())
-        .spawn(move || {
-            accept_loop(listener, sender, token, accept_shutdown, accept_snapshot)
-        })
+        .spawn(move || accept_loop(listener, sender, token, accept_shutdown, accept_snapshot))
         .ok()?;
     info!(
         "IPC: mount window channel on 127.0.0.1:{port} (port file {})",

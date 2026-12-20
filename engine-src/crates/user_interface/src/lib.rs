@@ -42,6 +42,7 @@ mod media_dialog;
 pub mod rom_folders;
 mod session;
 mod shell;
+mod shell_overlay;
 pub mod texts;
 
 /// The global allocator of the test binary. It counts the allocations of each thread.

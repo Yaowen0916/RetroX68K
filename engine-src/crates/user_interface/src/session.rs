@@ -30,10 +30,8 @@ use crate::{
     input::{KeyOverrides, KeyboardForwardingState},
     machines::{initialize_machine, sdl_host_date_time_source},
     media_dialog::ImageEntry,
+    shell_overlay::ShellPersisted,
 };
-
-/// Analog-stick magnitude past which a left-stick axis counts as a held direction.
-const GAMEPAD_AXIS_DEADZONE: i16 = 16384;
 
 /// The reason a session ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,9 +120,9 @@ pub(crate) struct Session {
     /// The open overlay over the paused game. It is the root of the pass of
     /// the session, run with `run`.
     overlay: Option<SessionOverlay>,
-    /// The disk-swap panel in the right fullscreen side bar. It
-    /// pops up by itself when a swap is needed (no Ctrl); without
-    /// a side bar the launcher swap window is the fallback.
+    /// The disk-swap panel in the right fullscreen side bar. It is
+    /// the fallback swap surface when the GUI cannot draw the F11
+    /// shell DISK page, which is where a needed swap pops up now.
     mount_bezel: MountBezel,
     /// Whether the CRT effect is enabled.
     crt_enabled: bool,
@@ -140,6 +138,9 @@ pub(crate) struct Session {
     boot_warp_armed: bool,
     /// LoadAccel::Manual: holding Tab fast-forwards (MIDI muted).
     tab_fast_forward: bool,
+    /// A Ctrl+Tab shell press is still held: its Tab release is
+    /// swallowed instead of reaching the guest.
+    shell_tab_held: bool,
     /// Boot warp is currently running (screen black).
     boot_warping: bool,
     /// When boot warp stops arming (start + a few minutes).
@@ -165,6 +166,15 @@ pub(crate) struct Session {
     /// Frames warp stays suppressed after the player presses a key
     /// during a warp (they are interacting; do not fight them).
     boot_warp_suppress_frames: u32,
+    /// Auto tier boot phase: from power-on until the first MIDI
+    /// note-on, player key, or static screen with an idle disk
+    /// (a prompt). During it, picture changes do not stop warp:
+    /// the IPL/Human68k text boot screen changes every line, and
+    /// stopping on each change left boot speed unchanged on real
+    /// hardware (Chang 2026-12-17) while MIDI-dump loading, a
+    /// black/static screen, halved. Prompts stay protected by
+    /// the static+idle-disk stop.
+    boot_warp_phase: bool,
     /// Wall-clock instant of the last fast-forward emulation step, used to pace
     /// emulation at a fixed multiple of real time.
     last_emulation_tick: Instant,
@@ -185,9 +195,10 @@ pub(crate) struct Session {
     /// letters follow the boot device, so the mount window predicts
     /// them from this.
     boot_slot: &'static str,
-    /// How often the mount window was asked to show itself (no side
-    /// bar for the in-engine panel). Reported in the IPC status; the
-    /// mount child shows itself when it changes.
+    /// How often the mount window was asked to show itself (the
+    /// fallback path: no GUI for the shell and no side bar for the
+    /// panel). Reported in the IPC status; the mount child shows
+    /// itself when it changes.
     mount_show_requests: u64,
     /// Effective host pause (manual or automatic): guest stepping
     /// stops, media are flushed and MIDI is panicked. P remains the
@@ -200,9 +211,15 @@ pub(crate) struct Session {
     /// successful next-disk swap clears only this; a manual pause
     /// is never converted into an automatic one.
     auto_paused: bool,
-    /// How many times the swap surface auto-popped. Reported in the
-    /// IPC status; the launcher window shows itself when it changes.
+    /// How many times the fallback swap surface auto-popped (the
+    /// F11 shell DISK page handles the normal case and does not
+    /// count here). Reported in the IPC status; the launcher
+    /// window shows itself when it changes.
     swap_requests: u64,
+    /// The drive whose swap prompt the F11 shell DISK page should
+    /// open for, set by the floppy-attention handler and taken by
+    /// `poll_floppy_attention`, which owns the host.
+    pending_shell_disk: Option<usize>,
     /// The drive of the latest auto-pop, or `None` before the first.
     swap_drive: Option<usize>,
     /// Why the latest auto-pop happened (`none` before the first).
@@ -210,6 +227,16 @@ pub(crate) struct Session {
     /// IPC/bezel restart asked; the shell runs `hard_reset` after
     /// `poll_ipc`.
     restart_requested: bool,
+    /// The persisted F11 shell values (SOUND / CONTROL), loaded from
+    /// `retrox68k-shell.ini` beside the engine executable at start and
+    /// written back when the shell changes them.
+    shell_persisted: ShellPersisted,
+    /// Whether the persisted shell volume has reached the audio engine
+    /// (the host owns it, so the first frame applies it).
+    shell_volume_applied: bool,
+    /// Frames until a shell-sent XF1 key is released on the guest
+    /// keyboard (a short hold, like a real tap), 0 when none is held.
+    xf1_release_frames: u32,
 }
 
 impl Drop for Session {
@@ -272,6 +299,24 @@ pub(super) fn initial_fdd2_index(
     } else {
         Some(0)
     }
+}
+
+/// The path of the F11 shell settings file, beside the engine
+/// executable (`engines\retrox68k-shell.ini` in a RetroX68K install).
+pub(super) fn shell_ini_path() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|dir| dir.join("retrox68k-shell.ini"))
+}
+
+/// Loads the persisted F11 shell values; a missing or unreadable file
+/// keeps the defaults (volume 100, deadzone 50%, fallback on).
+fn load_shell_persisted() -> ShellPersisted {
+    shell_ini_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| ShellPersisted::parse(&text))
+        .unwrap_or_default()
 }
 
 impl Session {
@@ -391,6 +436,7 @@ impl Session {
             boot_warp_armed: matches!(config.load_accel, LoadAccel::Auto | LoadAccel::Boot)
                 || config.boot_warp,
             tab_fast_forward: config.load_accel == LoadAccel::Manual,
+            shell_tab_held: false,
             boot_warping: false,
             boot_warp_deadline: Instant::now()
                 + std::time::Duration::from_secs(if config.load_accel == LoadAccel::Auto {
@@ -407,6 +453,7 @@ impl Session {
             boot_warp_last_disk_activity: 0,
             boot_warp_disk_idle_frames: 0,
             boot_warp_suppress_frames: 0,
+            boot_warp_phase: config.load_accel == LoadAccel::Auto,
             last_emulation_tick: Instant::now(),
             exit: None,
             media_flushed: false,
@@ -418,9 +465,13 @@ impl Session {
             manual_paused: false,
             auto_paused: false,
             swap_requests: 0,
+            pending_shell_disk: None,
             swap_drive: None,
             swap_reason: "none",
             restart_requested: false,
+            shell_persisted: load_shell_persisted(),
+            shell_volume_applied: false,
+            xf1_release_frames: 0,
             config,
         };
         // Seed the IPC status snapshot before the first frame so the
@@ -658,12 +709,19 @@ impl Session {
             let connected = host.gamepad_connected(slot);
             let state = if connected {
                 let mut state = self.gamepad_buttons[slot];
-                state.left |= self.gamepad_axis_x[slot] <= -GAMEPAD_AXIS_DEADZONE;
-                state.right |= self.gamepad_axis_x[slot] >= GAMEPAD_AXIS_DEADZONE;
-                state.up |= self.gamepad_axis_y[slot] <= -GAMEPAD_AXIS_DEADZONE;
-                state.down |= self.gamepad_axis_y[slot] >= GAMEPAD_AXIS_DEADZONE;
+                // F11 shell CONTROL: Swap A/B exchanges trigger 1/2.
+                if self.shell_persisted.swap_ab {
+                    std::mem::swap(&mut state.trigger1, &mut state.trigger2);
+                }
+                // F11 shell CONTROL: the left-stick deadzone is a
+                // percent of full deflection (default 50% = 16384).
+                let deadzone = (32767 * self.shell_persisted.deadzone as i32 / 100) as i16;
+                state.left |= self.gamepad_axis_x[slot] <= -deadzone;
+                state.right |= self.gamepad_axis_x[slot] >= deadzone;
+                state.up |= self.gamepad_axis_y[slot] <= -deadzone;
+                state.down |= self.gamepad_axis_y[slot] >= deadzone;
                 state
-            } else if slot == 0 {
+            } else if slot == 0 && self.shell_persisted.keyboard_fallback {
                 self.keyboard_joystick
             } else {
                 JoystickState::default()

@@ -238,12 +238,14 @@ fn setting_value(
         ValueKind::Choice(_) | ValueKind::OnOff => {
             Ok(Ok(context.to_symbol_name(value)?.to_owned()))
         }
-        ValueKind::Number(_) | ValueKind::Path(_) | ValueKind::PathList | ValueKind::Language | ValueKind::Text => {
-            Ok(Err(format!(
-                "internal error: the machine specification reads no value of '{}'",
-                setting.key
-            )))
-        }
+        ValueKind::Number(_)
+        | ValueKind::Path(_)
+        | ValueKind::PathList
+        | ValueKind::Language
+        | ValueKind::Text => Ok(Err(format!(
+            "internal error: the machine specification reads no value of '{}'",
+            setting.key
+        ))),
     }
 }
 

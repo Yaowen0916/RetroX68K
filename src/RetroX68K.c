@@ -13,13 +13,11 @@
  *   engines\roms\mt32\     user-supplied MT-32 ROMs
  *   saves\<CODE>\          save data
  *
- * Menu: Up/Down select, Enter start, F1 aux (import helper),
- * F2 settings, F3 language, F4 help, F5 rescan, Esc quit.
- * F1 explains drag-and-drop import: dropping an old folder / zip /
- * disk file on the main window runs Aux\aux.py, then rescans.
- * With no game media detected at startup the aux window opens
- * directly. Disk swapping is done with the
- * mount window / right side-bar panel buttons (Next / Eject).
+ * Menu: Up/Down select, Enter start, F1 help, F2 settings,
+ * F3 language, F5 rescan, Esc quit. Disk swapping is done on the
+ * shell DISK page (Next Disk / Eject per drive); it opens by
+ * itself when the guest waits for a disk. The mount window child
+ * stays as a fallback (pause/restart/stop, GUI-font failure).
  * F2 first row is a two-tier preset (high/efficiency, efficiency
  * by default for low-speed PCs); boot warp is fastest in the
  * efficiency tier (auto warp, original filter). X68000 only has
@@ -83,9 +81,10 @@ typedef struct {
     int crt_vignette;
     int perf_tier;         /* F2 建議檔位 0 high|1 efficiency (default)
                               |2 custom (rows micro-adjusted) */
-    int mount_window;      /* F2 mount window shown at start, default
-                              off in UI mode (minimized resident);
-                              no-UI direct launch shows it */
+    int mount_window;      /* F2: mount window EXPANDED at start.
+                              Default off: minimized on the taskbar
+                              (Chang 2026-12-20); swaps open the
+                              shell DISK page, not this window. */
     char last_game[64];    /* LastGame= menu selection remembered (code) */
     int last_scroll;       /* LastScroll= list top index remembered */
 } RxSettings;
@@ -529,7 +528,7 @@ static const char *rx_language_canonical(const char *v) {
     return "zh-TW";
 }
 /* F3 cycle: zh-TW -> en -> ja -> zh-TW (menu layer only; in-game keys,
-   F11=XF1 included, belong to the engine and are untouched). */
+   Ctrl+Tab shell menu included, F11=XF1 guest key, belong to the engine). */
 static const char *rx_language_next(const char *v) {
     if (rx_ieq(v, "en")) return "ja";
     if (rx_ieq(v, "ja")) return "zh-TW";
@@ -651,7 +650,7 @@ static void rx_settings_default(RxSettings *s) {
     s->crt_glow = 1;
     s->crt_vignette = 1;
     s->perf_tier = 1;
-    s->mount_window = 0; /* UI launch: F2 opt-in; direct launch: on */
+    s->mount_window = 0; /* default minimized, never expanded */
     s->last_game[0] = 0;
     s->last_scroll = 0;
 }
@@ -706,7 +705,11 @@ static void rx_settings_load(const char *root, RxSettings *s) {
         int b = rx_parse_bool(v);
         if (b >= 0) s->crt_vignette = b;
     }
-    if (rx_ini_get(path, "MountWindow", v, sizeof v)) {
+    /* Legacy MountWindow=on is deliberately not read: the mount
+       window now defaults to minimized (Chang 2026-12-20), so an
+       old ini cannot keep expanding it. F2 re-opts-in via the new
+       MountWindowExpand key. */
+    if (rx_ini_get(path, "MountWindowExpand", v, sizeof v)) {
         int b = rx_parse_bool(v);
         if (b >= 0) s->mount_window = b;
     }
@@ -746,7 +749,7 @@ static int rx_settings_save(const char *root, const RxSettings *s) {
         "CrtGlow=%s\n"
         "CrtVignette=%s\n"
         "PerfTier=%d\n"
-        "MountWindow=%s\n"
+        "MountWindowExpand=%s\n"
         "LastGame=%s\n"
         "LastScroll=%d\n",
         s->midi_mode, s->midi_device,
@@ -1914,7 +1917,7 @@ int main(int argc, char **argv) {
     RxSettings s;
     rx_settings_load(root, &s);
     printf("settings: MidiMode=%s MidiDevice=%s MidiInDevice=%s Machine=%s "
-           "LoadAccel=%s Language=%s Filter=%s CrtScan=%d CrtCurve=%d CrtMask=%s CrtGlow=%s CrtVignette=%s PerfTier=%d MountWindow=%s\n",
+           "LoadAccel=%s Language=%s Filter=%s CrtScan=%d CrtCurve=%d CrtMask=%s CrtGlow=%s CrtVignette=%s PerfTier=%d MountWindowExpand=%s\n",
            s.midi_mode, s.midi_device, s.midi_in_device, s.machine,
            s.load_accel, s.language, rx_filter_canonical(s.filter),
            s.crt_scan, s.crt_curve,
@@ -2388,15 +2391,10 @@ static RxSettings g_set;
 static RxGame g_games[RX_MAX_GAMES];
 static int g_ngames = 0;
 static HWND g_main, g_list, g_detail, g_status, g_cover;
-static HWND g_btns[6];
+static HWND g_btns[5];
 static wchar_t g_notice[256]; /* one-line notice (e.g. F3 font note),
                                  shown in the footer until selection moves */
 static void rx_refresh_detail(void);
-static void rx_aux(void);   /* F1 import helper window (modeless) */
-static void rx_help(void);  /* F4 help window */
-static void rx_handle_drop(HDROP drop); /* WM_DROPFILES -> Aux\aux.py */
-static void rx_settings_dialog(void);   /* F2 */
-static void rx_cycle_language(void);    /* F3 */
 static int g_direct_index = -1; /* no-UI direct launch: GAME subdir name arg */
 static int g_mount_override = -1; /* --mount-window=1 / --no-mount-window=0 */
 /* Mount child resident? Always (unless --no-mount-window disables
@@ -2408,7 +2406,8 @@ static int g_mount_override = -1; /* --mount-window=1 / --no-mount-window=0 */
 static int rx_mount_window_on(void) { return g_mount_override != 0; }
 static int rx_mount_window_visible(void) {
     if (g_mount_override >= 0) return g_mount_override;
-    if (g_direct_index >= 0) return 1; /* direct launch shows it */
+    /* Default minimized even on direct launch; only the F2
+       opt-in (MountWindowExpand) expands it at start. */
     return g_set.mount_window;
 }
 static int rx_mount_child_main(const char *port_file, DWORD engine_pid,
@@ -2476,8 +2475,8 @@ static const wchar_t *rx_status_label(const RxGame *g) {
     if (g->status == RX_ST_PLAYABLE)
         return rx_tr(L"可玩", L"Playable", L"プレイ可能");
     if (g->status == RX_ST_NO_MEDIA)
-        return rx_tr(L"缺遊戲檔", L"No media", L"メディアなし");
-    return rx_tr(L"還不能玩", L"Not ready", L"未準備");
+        return rx_tr(L"缺媒體", L"No media", L"メディアなし");
+    return rx_tr(L"未就緒", L"Not ready", L"未準備");
 }
 static void rx_status_colors(const RxGame *g, COLORREF *bg, COLORREF *fg) {
     if (g->status == RX_ST_PLAYABLE) { *bg = RGB(28, 64, 40); *fg = RGB(140, 230, 160); }
@@ -2504,14 +2503,13 @@ static const wchar_t *rx_next_lang_label(void) {
     return L"繁體中文";
 }
 static void rx_refresh_buttons(void) {
-    const wchar_t *btns[6];
+    const wchar_t *btns[5];
     btns[0] = rx_tr(L"啟動", L"Start", L"開始");
-    btns[1] = rx_tr(L"F1 輔助", L"F1 Import", L"F1 取込");
+    btns[1] = rx_tr(L"F1 說明", L"F1 Help", L"F1 ヘルプ");
     btns[2] = rx_tr(L"F2 設定", L"F2 Settings", L"F2 設定");
-    btns[3] = rx_tr(L"F4 說明", L"F4 Help", L"F4 ヘルプ");
-    btns[4] = rx_tr(L"F5 掃描", L"F5 Rescan", L"F5 再スキャン");
-    btns[5] = rx_tr(L"指令預覽", L"Command", L"コマンド");
-    for (int i = 0; i < 6; i++)
+    btns[3] = rx_tr(L"F5 掃描", L"F5 Rescan", L"F5 再スキャン");
+    btns[4] = rx_tr(L"指令預覽", L"Command", L"コマンド");
+    for (int i = 0; i < 5; i++)
         if (g_btns[i]) SetWindowTextW(g_btns[i], btns[i]);
 }
 static HFONT rx_make_font(int px, int bold) {
@@ -2640,9 +2638,9 @@ static void rx_remember_selection(int save) {
 }
 /* F3: cycle zh-TW -> en -> ja, write Language= back immediately and
    repaint now. The font family is chosen at startup (rx_make_font),
-   so it applies at next launch: the footer notice and F4
+   so it honestly applies at next launch: the footer notice and F1
    both say so instead of pretending it switched. Language is
-   main-header F3 only. Menu layer only: in-game F11 = guest XF1. */
+   main-header F3 only. Menu layer only: in-game Ctrl+Tab = shell menu, F11 = guest XF1. */
 static void rx_cycle_language(void) {
     rx_remember_selection(0);
     rx_copy(g_set.language, sizeof g_set.language,
@@ -2698,11 +2696,11 @@ static void rx_layout(int w, int h) {
                    g_rc_right.right - g_rc_right.left - 64,
                    g_rc_right.bottom - g_rc_gametitle.bottom - 10, TRUE);
     if (g_status)
-        MoveWindow(g_status, 28, h - 34, w - 28 - 6 * 104 - 16, 24, TRUE);
-    const int ids[] = {101, 102, 103, 107, 104, 105};
-    for (int i = 0; i < 6; i++) {
+        MoveWindow(g_status, 28, h - 34, w - 28 - 5 * 104 - 16, 24, TRUE);
+    const int ids[] = {101, 102, 103, 104, 105};
+    for (int i = 0; i < 5; i++) {
         HWND b = g_main ? GetDlgItem(g_main, ids[i]) : NULL;
-        if (b) MoveWindow(b, w - 24 - (6 - i) * 104 + 8, h - 36, 96, 30, TRUE);
+        if (b) MoveWindow(b, w - 24 - (5 - i) * 104 + 8, h - 36, 96, 30, TRUE);
     }
 }
 /* Load Info\<CODE>.jpg (fallback Info\default.jpg, as RetroDOS). */
@@ -2727,7 +2725,6 @@ static void rx_cover_reload(void) {
     if (g_cover) InvalidateRect(g_cover, NULL, TRUE);
 }
 static LRESULT CALLBACK rx_cover_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_DROPFILES) { rx_handle_drop((HDROP)wp); return 0; }
     if (m == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
@@ -2782,14 +2779,13 @@ static void rx_paint_main(HWND h) {
                        L"neetan fork · neetandev に感謝"),
                  (RECT){268, 24, 570, 50}, RX_MUTED, g_font_sub,
                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    wchar_t right[160];
+    wchar_t right[128];
     /* Language lives here (top-right告知) + F3; F2 has no language
        row (Chang 2026-12-15: no duplication). Shows current -> next. */
-    _snwprintf(right, 160, L"%d %s　F1 %s　F2 %s　F4 %s　%s · F3→%s", g_ngames,
+    _snwprintf(right, 128, L"%d %s　F1 %s　F2 %s　%s · F3→%s", g_ngames,
                rx_tr(L"款", L"games", L"本"),
-               rx_tr(L"輔助", L"Import", L"取込"),
-               rx_tr(L"設定", L"Settings", L"設定"),
                rx_tr(L"說明", L"Help", L"ヘルプ"),
+               rx_tr(L"設定", L"Settings", L"設定"),
                rx_cur_lang_label(), rx_next_lang_label());
     rx_draw_text(dc, right, (RECT){rc.right - 700, 20, rc.right - 28, 50},
                  RX_MUTED, g_font_head,
@@ -2821,7 +2817,7 @@ static void rx_paint_main(HWND h) {
     EndPaint(h, &ps);
 }
 /* Owner-drawn list row: [n] + title (never greyed out; the status
-   badge at the right says 可玩/缺遊戲檔/還不能玩), second line in player
+   badge at the right says 可玩/缺媒體/未就緒), second line in player
    language: year · company · MIDI mode · has-save. Mount counts moved
    to the detail small print (P1). */
 static void rx_draw_list_item(DRAWITEMSTRUCT *d) {
@@ -2909,9 +2905,9 @@ static const wchar_t *rx_builtin_desc(const RxGame *g) {
         return rx_tr(L"快打旋風II' Champion Edition（1993）：遊戲內音源選 MIDI，音樂送 SC-8850。CAPCOM 6 鍵：拳 X/Y/RB、腳 A/B/RT；進遊戲後在選項把搖桿模式選 CPSF-MD。標題淡入很暗，先等十秒。",
                      L"Street Fighter II' Champion Edition (1993): pick MIDI in game and music goes to the SC-8850. CAPCOM 6 buttons: punches X/Y/RB, kicks A/B/RT; set the pad mode to CPSF-MD in options. The title fade is dark - wait ten seconds.",
                      L"ストリートファイターII' チャンピオンエディション（1993）：ゲーム内でMIDIを選ぶと音楽がSC-8850へ。CAPCOM 6ボタン：パンチ X/Y/RB、キック A/B/RT。オプションでパッドモードをCPSF-MDに。タイトルは暗くフェードインするので10秒待ってください。");
-    return rx_tr(L"X68000 遊戲。把自備映像放進遊戲目錄，Enter 開始；操作說明在 F4。",
-                 L"An X68000 game. Put your own image in the game folder and press Enter; controls are in F4.",
-                 L"X68000のゲーム。自分のイメージをゲームフォルダに入れてEnterで開始。操作はF4へ。");
+    return rx_tr(L"X68000 遊戲。把自備映像放進遊戲目錄，Enter 開始；F1 有操作說明。",
+                 L"An X68000 game. Put your own image in the game folder and press Enter; F1 has the controls.",
+                 L"X68000のゲーム。自分のイメージをゲームフォルダに入れてEnterで開始。操作はF1へ。");
 }
 static const wchar_t *rx_accel_label(const char *mode) {
     if (rx_ieq(mode, "auto"))
@@ -2931,9 +2927,9 @@ static void rx_refresh_detail(void) {
     int i = rx_sel();
     if (i < 0) {
         _snwprintf(buf, 8192, L"%s",
-            rx_tr(L"還沒有遊戲。把舊目錄、zip 或磁碟檔拖進這個視窗，就會自動匯入；也可以按 F1 看輔助說明。\r\n本程式不含 ROM 或遊戲，全部請自備；引擎是 neetan fork，感謝 neetandev。",
-                  L"No games yet. Drag an old folder, a zip, or disk files into this window to import them, or press F1 for the import helper.\r\nNo ROMs or games are included; bring your own. The engine is a neetan fork, thanks to neetandev.",
-                  L"まだゲームがありません。旧フォルダ、zip、ディスクファイルをこのウィンドウにドラッグすると取り込めます。F1で取込ヘルプも見られます。\r\nROM・ゲームは含まれません。すべて自備です。エンジンはneetan forkです。neetandevに感謝。"));
+            rx_tr(L"尚無遊戲。下一步：把自備磁碟映像放進 GAME\\<代號>\\ 遊戲目錄，再按 F5 重新掃描。\r\n本程式不含 ROM、磁碟或任何遊戲資產；引擎是 neetan fork，感謝 neetandev。",
+                  L"No games yet. Next step: put your own disk images in a GAME\\<CODE>\\ folder and press F5 to rescan.\r\nNo ROMs, disks or game assets are included; the engine is a neetan fork, thanks to neetandev.",
+                  L"まだゲームがありません。次の手順：自分のディスクイメージを GAME\\<CODE>\\ フォルダに入れてF5で再スキャン。\r\nROM・ディスク・ゲーム資産は含まれません。エンジンはneetan forkです。neetandevに感謝。"));
     } else {
         RxGame *g = &g_games[i];
         const char *desc8 = rx_ieq(g_set.language, "en") && g->desc_en[0]
@@ -2962,13 +2958,13 @@ static void rx_refresh_detail(void) {
             _snwprintf(sound, 256, L"%s",
                 rx_tr(L"內建 FM（無 MIDI）", L"Built-in FM (no MIDI)",
                       L"内蔵FM（MIDIなし）"));
-        /* Special controls only; the general key map lives in F4. */
+        /* Special controls only; the general key map lives in F1. */
         wchar_t controls[512];
         _snwprintf(controls, 512, L"%s",
             rx_mouse_capture_on(g)
-                ? rx_tr(L"滑鼠類比（自動捕捉、左鍵射擊）；Xbox 左搖桿／飛行搖桿也可，扳機射擊，釋放方式見 F4",
-                        L"Analog mouse (auto-capture, left button fires); Xbox left stick / flight stick also work, trigger fires; release in F4",
-                        L"マウスアナログ（自動キャプチャ、左ボタン射撃）。Xbox左スティック／フライトスティックも可、トリガーで射撃。解放はF4へ")
+                ? rx_tr(L"滑鼠類比（自動捕捉、左鍵射擊）；Xbox 左搖桿／飛行搖桿也可，扳機射擊，釋放方式見 F1",
+                        L"Analog mouse (auto-capture, left button fires); Xbox left stick / flight stick also work, trigger fires; release in F1",
+                        L"マウスアナログ（自動キャプチャ、左ボタン射撃）。Xbox左スティック／フライトスティックも可、トリガーで射撃。解放はF1へ")
                 : rx_ieq(g->joypad, "capcom6")
                       ? rx_tr(L"CAPCOM 6 鍵（拳 X/Y/RB、腳 A/B/RT）；遊戲選項搖桿模式選 CPSF-MD",
                               L"CAPCOM 6 (punches X/Y/RB, kicks A/B/RT); set pad mode CPSF-MD in options",
@@ -2977,9 +2973,9 @@ static void rx_refresh_detail(void) {
                             ? rx_tr(L"MD 6 鍵手把；雙人對戰用第二支手把",
                                     L"MD 6-button pad; second pad for versus",
                                     L"MD 6ボタンパッド。対戦は2つ目のパッドで")
-                            : rx_tr(L"手把／方向鍵+Z/X（一般操作見 F4）",
-                                    L"Pad / arrows+Z/X (general keys in F4)",
-                                    L"パッド／方向キー+Z/X（一般操作はF4へ）"));
+                            : rx_tr(L"手把／方向鍵+Z/X（一般操作見 F1）",
+                                    L"Pad / arrows+Z/X (general keys in F1)",
+                                    L"パッド／方向キー+Z/X（一般操作はF1へ）"));
         /* Line 1: can it start, and if not, the exact next step. */
         wchar_t start_line[640], wcode[128];
         rx_wide(g->code, wcode, 128);
@@ -2990,39 +2986,39 @@ static void rx_refresh_detail(void) {
                       L"プレイ可能 — Enterで開始"));
         else if (g->status == RX_ST_NO_MEDIA)
             _snwprintf(start_line, 640,
-                rx_tr(L"缺遊戲檔 — 把舊目錄、zip 或磁碟檔拖進視窗匯入，或把映像放進 GAME\\%s\\ 後按 F5",
-                      L"No media - drag an old folder, zip or disk file into the window, or put your image in GAME\\%s\\ and press F5",
-                      L"メディアなし — 旧フォルダ、zip、ディスクファイルをドラッグするか、イメージを GAME\\%s\\ に入れてF5"),
+                rx_tr(L"缺媒體 — 下一步：把自備映像放進 GAME\\%s\\，再按 F5 重新掃描",
+                      L"No media - next step: put your own image in GAME\\%s\\, then press F5 to rescan",
+                      L"メディアなし — 次の手順：自分のイメージを GAME\\%s\\ に入れてF5で再スキャン"),
                 wcode);
         else if (g->status_reason == RX_SR_ENGINE)
             _snwprintf(start_line, 640, L"%s",
-                rx_tr(L"還不能玩 — 請把 engines\\neetan.exe 放回 engines\\ 資料夾，再按 F5",
-                      L"Not ready - put engines\\neetan.exe back in the engines\\ folder, then press F5",
-                      L"未準備 — engines\\neetan.exe を engines\\ フォルダに戻してF5"));
+                rx_tr(L"未就緒 — 下一步：把 engines\\neetan.exe 放回 engines\\ 資料夾，再按 F5",
+                      L"Not ready - next step: put engines\\neetan.exe back in the engines\\ folder, then press F5",
+                      L"未準備 — 次の手順：engines\\neetan.exe を engines\\ フォルダに戻してF5"));
         else if (g->status_reason == RX_SR_BIOS)
             _snwprintf(start_line, 640, L"%s",
-                rx_tr(L"還不能玩 — 請把自備 BIOS 放進 engines\\roms\\x68k\\ 後按 F5（按 Enter 會列出缺哪些 ROM）",
-                      L"Not ready - put your BIOS in engines\\roms\\x68k\\ and press F5 (Enter lists the missing ROMs)",
-                      L"未準備 — BIOSを engines\\roms\\x68k\\ に入れてF5（Enterで不足ROMを表示）"));
+                rx_tr(L"未就緒 — 下一步：自備 BIOS 放進 engines\\roms\\x68k\\ 後按 F5（按 Enter 會列出缺哪些 ROM）",
+                      L"Not ready - next step: put your BIOS in engines\\roms\\x68k\\ and press F5 (Enter lists the missing ROMs)",
+                      L"未準備 — 次の手順：BIOSを engines\\roms\\x68k\\ に入れてF5（Enterで不足ROMを表示）"));
         else if (g->status_reason == RX_SR_MT32)
             _snwprintf(start_line, 640, L"%s",
-                rx_tr(L"還不能玩 — 請把自備 MT-32 ROM 放進 engines\\roms\\mt32\\ 後按 F5，或在 F2 把 MIDI 模式改回 external",
-                      L"Not ready - put your MT-32 ROMs in engines\\roms\\mt32\\ and press F5, or set MIDI mode back to external in F2",
-                      L"未準備 — MT-32 ROMを engines\\roms\\mt32\\ に入れてF5、またはF2でMIDIモードをexternalに戻す"));
+                rx_tr(L"未就緒 — 下一步：自備 MT-32 ROM 放進 engines\\roms\\mt32\\ 後按 F5，或在 F2 把 MIDI 模式改回 external",
+                      L"Not ready - next step: put your MT-32 ROMs in engines\\roms\\mt32\\ and press F5, or set MIDI mode back to external in F2",
+                      L"未準備 — 次の手順：MT-32 ROMを engines\\roms\\mt32\\ に入れてF5、またはF2でMIDIモードをexternalに戻す"));
         else
             _snwprintf(start_line, 640,
-                rx_tr(L"還不能玩 — 請把缺少的遊戲檔補進 GAME\\%s\\ 後按 F5（按 Enter 會列出缺哪些檔）",
-                      L"Not ready - add the missing media file to GAME\\%s\\ and press F5 (Enter lists what is missing)",
-                      L"未準備 — 不足メディアを GAME\\%s\\ に補ってF5（Enterで不足ファイルを表示）"),
+                rx_tr(L"未就緒 — 下一步：補齊缺少的媒體檔到 GAME\\%s\\ 後按 F5（按 Enter 會列出缺檔）",
+                      L"Not ready - next step: add the missing media file to GAME\\%s\\ and press F5 (Enter lists what is missing)",
+                      L"未準備 — 次の手順：不足メディアを GAME\\%s\\ に補ってF5（Enterで不足ファイルを表示）"),
                 wcode);
         /* Player language only: playable, music, disks
            pre-mounted, controls. No engineering small print. */
         wchar_t disks_line[256];
         if (g->ndisk >= 2)
             _snwprintf(disks_line, 256,
-                rx_tr(L"FD %d 片，兩片預掛；需要換片時小窗自動跳出",
-                      L"%d floppies, two pre-mounted; swap window pops up when needed",
-                      L"FD %d枚、2枚事前マウント。交換時は小窓が自動表示"),
+                rx_tr(L"FD %d 片，兩片預掛；需要換片時 殼 DISK 頁自動打開",
+                      L"%d floppies, two pre-mounted; shell DISK page opens when a swap is needed",
+                      L"FD %d枚、2枚事前マウント。交換時はシェルDISKページが自動表示"),
                 g->ndisk);
         else if (g->ndisk == 1)
             _snwprintf(disks_line, 256, L"%s",
@@ -3051,9 +3047,9 @@ static void rx_refresh_detail(void) {
         _snwprintf(st, 512, L"%s", g_notice);
     else
         _snwprintf(st, 512,
-               rx_tr(L"↑↓選擇　Enter啟動　F1輔助　F2設定　F3 %s　F4說明　F5重新掃描　Esc離開",
-                     L"Up/Down  Enter start  F1 import  F2 settings  F3 %s  F4 help  F5 rescan  Esc quit",
-                     L"↑↓選択　Enter開始　F1取込　F2設定　F3 %s　F4ヘルプ　F5再スキャン　Esc終了"),
+               rx_tr(L"↑↓選擇　Enter啟動　F1說明　F2設定　F3 %s　F5重新掃描　Esc離開",
+                     L"Up/Down select  Enter start  F1 help  F2 settings  F3 %s  F5 rescan  Esc quit",
+                     L"↑↓選択　Enter開始　F1ヘルプ　F2設定　F3 %s　F5再スキャン　Esc終了"),
                rx_next_lang_label());
     SetWindowTextW(g_status, st);
 }
@@ -3089,118 +3085,6 @@ static void rx_rescan(void) {
     }
     rx_refresh_detail();
 }
-
-/* ---------- F1 aux import: drop old folder / zip / disk files ----------
-   Dropping on the main window (or the aux window) runs Aux\aux.py
-   with the dropped paths; aux.py copies recognised files into place
-   (game disks, BIOS, MT-32 ROMs, Info, saves), never deletes the
-   originals, skips duplicates and leaves conflicts untouched, then
-   we rescan so imported games appear at once. Python is required,
-   same as Aux\輔助-拖入舊目錄.bat; "python" is tried first, then the
-   "py -3" launcher. The import runs in a visible console so copying
-   progress is seen, and this window waits for it to finish. */
-static int rx_run_aux_import(wchar_t *paths[], int npaths) {
-    char aux8[RX_PATH], tmp[RX_PATH];
-    rx_join(tmp, sizeof tmp, g_root, "Aux");
-    rx_join(aux8, sizeof aux8, tmp, "aux.py");
-    if (!rx_file_exists(aux8)) {
-        MessageBoxW(g_main,
-            rx_tr(L"找不到 Aux\\aux.py，無法匯入。請把 Aux 資料夾放回 RetroX68K 目錄。",
-                  L"Aux\\aux.py is missing, so import cannot run. Put the Aux folder back next to RetroX68K.exe.",
-                  L"Aux\\aux.py が見つからないため取り込めません。Auxフォルダを戻してください。"),
-            L"RetroX68K", MB_ICONWARNING);
-        return 0;
-    }
-    wchar_t waux[RX_PATH], wroot[RX_PATH];
-    rx_wide(aux8, waux, RX_PATH);
-    rx_wide(g_root, wroot, RX_PATH);
-    static wchar_t cmd[32768];
-    const wchar_t *launchers[2] = {L"python", L"py -3"};
-    for (int t = 0; t < 2; t++) {
-        int len = _snwprintf(cmd, 32768, L"%s \"%s\"", launchers[t], waux);
-        if (len < 0) return 0;
-        for (int i = 0; i < npaths; i++) {
-            int add = _snwprintf(cmd + len, 32768 - len, L" \"%s\"", paths[i]);
-            if (add < 0 || len + add >= 32768) return 0;
-            len += add;
-        }
-        STARTUPINFOW si = {sizeof si};
-        PROCESS_INFORMATION pi;
-        /* CREATE_NEW_CONSOLE: aux.py prints what it copies; the player
-           watches it work instead of staring at a frozen menu. */
-        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
-                            CREATE_NEW_CONSOLE, NULL, wroot, &si, &pi))
-            continue; /* launcher not found: try the next one */
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return code == 0;
-    }
-    MessageBoxW(g_main,
-        rx_tr(L"找不到 Python，無法執行 Aux\\aux.py。請先安裝 Python，或自己把遊戲檔放進 GAME\\<代號>\\ 後按 F5 重新掃描。",
-              L"Python was not found, so Aux\\aux.py cannot run. Install Python, or put the game files in GAME\\<CODE>\\ yourself and press F5 to rescan.",
-              L"Pythonが見つからないため Aux\\aux.py を実行できません。Pythonを入れるか、ゲームファイルを GAME\\<CODE>\\ に入れてF5で再スキャンしてください。"),
-        L"RetroX68K", MB_ICONWARNING);
-    return 0;
-}
-static void rx_handle_drop(HDROP drop) {
-    UINT n = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
-    if (!n) { DragFinish(drop); return; }
-    static wchar_t storage[64][RX_PATH];
-    wchar_t *paths[64];
-    int npaths = 0;
-    for (UINT i = 0; i < n && npaths < 64; i++) {
-        if (DragQueryFileW(drop, i, storage[npaths], RX_PATH))
-            paths[npaths] = storage[npaths], npaths++;
-    }
-    DragFinish(drop);
-    if (!npaths) return;
-    if (g_status) {
-        SetWindowTextW(g_status, rx_tr(L"匯入中…",
-                                       L"Importing...",
-                                       L"取り込み中…"));
-        UpdateWindow(g_status);
-    }
-    int ok = rx_run_aux_import(paths, npaths);
-    rx_rescan(); /* imported games show up right away */
-    _snwprintf(g_notice, 256, L"%s", ok
-        ? rx_tr(L"匯入完成，已重新掃描。紀錄在 Aux\\aux-log.txt。",
-                L"Import done; list rescanned. Log: Aux\\aux-log.txt.",
-                L"取り込み完了、再スキャンしました。記録は Aux\\aux-log.txt。")
-        : rx_tr(L"匯入沒有完成，已重新掃描。紀錄在 Aux\\aux-log.txt。",
-                L"Import did not finish; list rescanned. Log: Aux\\aux-log.txt.",
-                L"取り込みは完了しませんでした。再スキャン済み。記録は Aux\\aux-log.txt。"));
-    rx_refresh_detail();
-    if (g_main) SetForegroundWindow(g_main);
-    if (g_list) SetFocus(g_list);
-}
-/* Detail pane: accept drops too (it covers much of the main window),
-   and let the F keys work when it has focus. */
-static WNDPROC g_detail_orig;
-static LRESULT CALLBACK rx_detail_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_DROPFILES) { rx_handle_drop((HDROP)wp); return 0; }
-    if (m == WM_KEYDOWN) {
-        switch (wp) {
-        case VK_F1: rx_aux(); return 0;
-        case VK_F2: rx_settings_dialog(); return 0;
-        case VK_F3: rx_cycle_language(); return 0;
-        case VK_F4: rx_help(); return 0;
-        case VK_F5: rx_rescan(); return 0;
-        case VK_ESCAPE: PostMessageW(g_main, WM_CLOSE, 0, 0); return 0;
-        }
-    }
-    return CallWindowProcW(g_detail_orig, h, m, wp, lp);
-}
-/* Any game media detected? Placeholder GAME folders with no disk/HDF
-   yet do not count: at startup that opens the F1 aux window. */
-static int rx_any_game_media(void) {
-    for (int i = 0; i < g_ngames; i++)
-        if (g_games[i].status != RX_ST_NO_MEDIA) return 1;
-    return 0;
-}
-
 static void rx_launch(void) {
     int i = rx_sel();
     if (i < 0) return;
@@ -3253,13 +3137,13 @@ static void rx_launch(void) {
             if (!rx_file_exists(g->disks[j])) {
                 size_t n = strlen(missing_media);
                 snprintf(missing_media + n, sizeof missing_media - n,
-                         "缺少遊戲檔：%s\n", g->disks[j]);
+                         "缺媒體檔：%s\n", g->disks[j]);
             }
         for (int j = 0; j < RX_MAX_HDDS; j++)
             if (g->hdd_present[j] && !rx_file_exists(g->hdds[j])) {
                 size_t n = strlen(missing_media);
                 snprintf(missing_media + n, sizeof missing_media - n,
-                         "缺少遊戲檔：%s\n", g->hdds[j]);
+                         "缺媒體檔：%s\n", g->hdds[j]);
             }
         if (missing_media[0]) {
             size_t n = strlen(missing_media);
@@ -3267,7 +3151,7 @@ static void rx_launch(void) {
                      "請把自備映像放進 GAME\\%s\\ 後按 F5。", g->code);
             static wchar_t wmsg[4096];
             rx_wide(missing_media, wmsg, 4096);
-            MessageBoxW(g_main, wmsg, L"RetroX68K 缺遊戲檔", MB_ICONWARNING);
+            MessageBoxW(g_main, wmsg, L"RetroX68K 缺媒體", MB_ICONWARNING);
             return;
         }
     }
@@ -3489,9 +3373,9 @@ static void rx_launch(void) {
    and Pause/Restart/Stop. Every operation is a window button; no
    Ctrl keys to remember. Minimizing (explicit -- button, native
    minimize box, or close) sends resume-auto and stays resident on
-   the taskbar; it pops back up (no-activate) when the engine IPC
-   swap count or show count changes, highlighting the drive that
-   needs the next disk. It dies only with the engine. */
+   the taskbar and stays minimized by default (Chang 2026-12-20):
+   swap prompts open the shell DISK page instead of expanding
+   this window. It dies only with the engine. */
 #define RX_MW_W 480
 #define RX_MW_H 236       /* no HDD line */
 #define RX_MW_H_HDD 260   /* with the one-line HDD note */
@@ -3950,12 +3834,11 @@ static void rx_mw_refresh(void) {
     }
     RxIpcStatus st;
     if (!rx_parse_ipc_status_ex(reply, &st)) return;
-    int pop = 0;
+    /* Swap/show changes never expand this window (Chang
+       2026-12-20): the shell DISK page is the swap surface, this
+       window stays minimized until the player opens it. */
     if (g_mw_show_seen < 0) g_mw_show_seen = st.show;
-    else if (st.show != g_mw_show_seen) {
-        g_mw_show_seen = st.show;
-        pop = 1;
-    }
+    else if (st.show != g_mw_show_seen) g_mw_show_seen = st.show;
     if (st.swap >= 0) {
         if (g_mw_swap_seen < 0) {
             g_mw_swap_seen = st.swap;
@@ -3964,7 +3847,6 @@ static void rx_mw_refresh(void) {
                 st.swap_drive < 2) {
                 g_mw_highlight = st.swap_drive;
                 g_mw_highlight_idx = st.fd_idx[st.swap_drive];
-                pop = 1;
             }
         } else if (st.swap != g_mw_swap_seen) {
             g_mw_swap_seen = st.swap;
@@ -3972,7 +3854,7 @@ static void rx_mw_refresh(void) {
                                  ? st.swap_drive : -1;
             g_mw_highlight_idx = g_mw_highlight >= 0
                                      ? st.fd_idx[g_mw_highlight] : -2;
-            pop = 1; /* auto swap prompt: pop up, no focus steal */
+            /* highlight only; do not expand */
         }
     }
     /* The highlighted drive changed disks: swap is done. */
@@ -4025,7 +3907,6 @@ static void rx_mw_refresh(void) {
     }
     rx_mw_set_text(g_mw_status, status);
     rx_mw_render(1);
-    if (pop) rx_mw_pop_up();
 }
 /* Failures are quiet: status line only, never a modal box. */
 static void rx_mw_show_error(const char *reply) {
@@ -4302,12 +4183,12 @@ static int rx_mount_child_main(const char *port_file, DWORD engine_pid,
     return 0;
 }
 
-/* --- F4 help window (dark, synced with RetroDOS/RetroClab98) --- */
-static HWND g_help, g_help_edit;
+/* --- F1 help window (dark, synced with RetroDOS/RetroClab98) --- */
+static HWND g_f1, g_f1_edit;
 static LRESULT CALLBACK rx_child_key_proc(HWND h, UINT m, WPARAM wp,
                                           LPARAM lp) {
     WNDPROC orig = (WNDPROC)GetWindowLongPtrW(h, GWLP_USERDATA);
-    if (m == WM_KEYDOWN && (wp == VK_ESCAPE || wp == VK_F4)) {
+    if (m == WM_KEYDOWN && (wp == VK_ESCAPE || wp == VK_F1)) {
         PostMessageW(GetParent(h), WM_CLOSE, 0, 0);
         return 0;
     }
@@ -4320,7 +4201,7 @@ static void rx_subclass_keys(HWND ctl) {
 }
 
 /* Cap a dialog to the work area (taskbar excluded) and centre it, so
-   F1/F2/F4 never open taller than the screen (Chang 2026-12-15: F2 too
+   F1/F2 never open taller than the screen (Chang 2026-12-15: F2 too
    big, confirm button off-screen). Returns window x/y/w/h. */
 static void rx_fit_dialog(int want_w, int want_h, int *x, int *y,
                           int *w, int *h) {
@@ -4337,35 +4218,32 @@ static void rx_fit_dialog(int want_w, int want_h, int *x, int *y,
 }
 static const wchar_t *rx_help_text(void) {
     return rx_tr(
-    L"RetroX68K EMU 是模擬器（以 neetan fork 為引擎的選單介面），不是 recomp。感謝 neetandev；不含 ROM 或遊戲，全部自備。\r\n\r\n"
-    L"選單：↑↓ 選擇、Enter 啟動、F1 輔助、F2 設定、F3 語言、F4 說明、F5 重新掃描、Esc 離開。\r\n"
-    L"匯入遊戲：把舊目錄、zip 或磁碟檔拖進主視窗即可，說明在 F1。\r\n"
+    L"RetroX68K EMU 是模擬器（neetan fork 套皮 UI），不是 recomp。感謝 neetandev；不含 ROM 或遊戲，全部自備。\r\n\r\n"
+    L"選單：↑↓ 選擇、Enter 啟動、F1 說明、F2 設定、F3 語言、F5 重新掃描、Esc 離開。\r\n"
     L"遊戲放 GAME\\<代號>\\（軟碟或 .hdf）；BIOS 放 engines\\roms\\x68k\\；MT-32 ROM 放 engines\\roms\\mt32\\。\r\n\r\n"
-    L"操作：手把方向 + A/B（鍵盤方向鍵 + Z/X）；Alt+Enter 全螢幕。\r\n"
-    L"換片：小窗／右邊條按「下一片」「退片」，「—」縮小；需換片時自動跳出（只顯示文字等按鍵的提示偵測不到，請點工作列叫回小窗）。\r\n\r\n"
+    L"操作：手把方向 + A/B（鍵盤方向鍵 + Z/X）；Alt+Enter 全螢幕；遊戲中 Ctrl+Tab 開殼選單（VIDEO／SOUND／CONTROL／DISK／CHEAT，英文），F11 是遊戲 XF1 鍵。\r\n"
+    L"換片：殼 DISK 頁看 FD1／FD2 目前片與下一片，上下選、左右或 Enter 按 Next Disk／Eject；需換片時 DISK 頁自動打開，不再彈第二個小窗（只顯示文字等按鍵的提示偵測不到，請自己按 Ctrl+Tab 到 DISK 頁）。\r\n\r\n"
     L"F2 第一列建議檔位：高畫質／高效率兩段（預設高效率，開機最快），切換整組套用，下方列可微調。\r\n"
     L"惡魔城音源：3 = SC-8850、2 = MT-32。\r\n"
     L"MIDI 與濾鏡在 F2 設定。",
     L"RetroX68K EMU is an emulator (neetan fork with a launcher UI), not a recomp. Thanks to neetandev; no ROMs or games included, bring your own.\r\n\r\n"
-    L"Menu: Up/Down select, Enter start, F1 import, F2 settings, F3 language, F4 help, F5 rescan, Esc quit.\r\n"
-    L"Import: drag an old folder, a zip, or disk files into the main window; details in F1.\r\n"
+    L"Menu: Up/Down select, Enter start, F1 help, F2 settings, F3 language, F5 rescan, Esc quit.\r\n"
     L"Games go in GAME\\<CODE>\\ (floppies or .hdf); BIOS in engines\\roms\\x68k\\; MT-32 ROMs in engines\\roms\\mt32\\.\r\n\r\n"
-    L"In game: pad direction + A/B (keyboard arrows + Z/X); Alt+Enter fullscreen.\r\n"
-    L"Disk swap: Next / Eject in the small window or right side bar, -- minimizes; it pops up when a swap is needed (a text-only prompt cannot be detected - click the taskbar icon to bring the window back).\r\n\r\n"
+    L"In game: pad direction + A/B (keyboard arrows + Z/X); Alt+Enter fullscreen; Ctrl+Tab opens the shell menu (VIDEO / SOUND / CONTROL / DISK / CHEAT), F11 is the game XF1 key.\r\n"
+    L"Disk swap: shell DISK page shows FD1/FD2 current and next disk; Up/Down select, Left/Right or Enter runs Next Disk / Eject. It opens by itself when a swap is needed, no second window (a text-only prompt cannot be detected - press Ctrl+Tab and go to DISK yourself).\r\n\r\n"
     L"F2 first row is the recommended tier: High / Efficiency, two tiers (default Efficiency, fastest boot); picking one applies the whole group, rows below can be micro-adjusted.\r\n"
     L"Dracula sound menu: 3 = SC-8850, 2 = MT-32.\r\n"
     L"MIDI and filters are in F2.",
     L"RetroX68K EMU はエミュレータ（neetan fork の UI）で、recomp ではありません。neetandev に感謝。ROM・ゲームは含まれず、すべて自備です。\r\n\r\n"
-    L"メニュー：↑↓選択、Enter開始、F1取込、F2設定、F3言語、F4ヘルプ、F5再スキャン、Esc終了。\r\n"
-    L"取り込み：旧フォルダ、zip、ディスクファイルをメインウィンドウにドラッグ。詳しくはF1。\r\n"
+    L"メニュー：↑↓選択、Enter開始、F1ヘルプ、F2設定、F3言語、F5再スキャン、Esc終了。\r\n"
     L"ゲームは GAME\\<CODE>\\（フロッピーまたは .hdf）、BIOSは engines\\roms\\x68k\\、MT-32 ROMは engines\\roms\\mt32\\ へ。\r\n\r\n"
-    L"操作：パッド方向 + A/B（キーボードは方向キー + Z/X）。Alt+Enter全画面。\r\n"
-    L"ディスク交換：小窓／右ベゼルの「次へ」「イジェクト」、「—」で最小化。交換が必要な時に自動表示（文字だけのプロンプトは検出できないので、タスクバーから小窓を呼び戻してください）。\r\n\r\n"
+    L"操作：パッド方向 + A/B（キーボードは方向キー + Z/X）。Alt+Enter全画面。ゲーム中Ctrl+Tabでシェルメニュー（VIDEO／SOUND／CONTROL／DISK／CHEAT）、F11はゲームのXF1キー。\r\n"
+    L"ディスク交換：シェルDISKページでFD1/FD2の現在と次のディスクを確認、上下選択・左右またはEnterでNext Disk／Eject。交換が必要な時に自動表示、第二の小窓は出ません（文字だけのプロンプトは検出できないので、Ctrl+TabでDISKページを開いてください）。\r\n\r\n"
     L"F2の先頭行はおすすめ档位：高画質／高効率の2段（既定は高効率、起動最速）。選ぶと一括適用、下の行は微調整可。\r\n"
     L"悪魔城の音源：3 = SC-8850、2 = MT-32。\r\n"
     L"MIDIとフィルターはF2で設定。");
 }
-static LRESULT CALLBACK rx_help_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+static LRESULT CALLBACK rx_f1_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -4375,10 +4253,10 @@ static LRESULT CALLBACK rx_help_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         rx_fill(dc, &rc, g_br_bg);
         RECT header = {0, 0, rc.right, 48};
         rx_fill(dc, &header, g_br_header);
-        rx_draw_text(dc, rx_tr(L"RetroX68K EMU 說明（F4）", L"RetroX68K EMU Help (F4)", L"RetroX68K EMU ヘルプ（F4）"),
+        rx_draw_text(dc, rx_tr(L"RetroX68K EMU 說明（F1）", L"RetroX68K EMU Help (F1)", L"RetroX68K EMU ヘルプ（F1）"),
                      (RECT){24, 6, rc.right - 24, 42}, RX_GOLD,
                      g_font_f2_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        rx_draw_text(dc, rx_tr(L"按 Esc / F4 返回選單，↑↓ / 滾輪捲動", L"Esc / F4 back to menu, Up/Down / wheel scroll", L"Esc / F4でメニューへ、↑↓/ホイールスクロール"),
+        rx_draw_text(dc, rx_tr(L"按 Esc / F1 返回選單，↑↓ / 滾輪捲動", L"Esc / F1 back to menu, Up/Down / wheel scroll", L"Esc / F1でメニューへ、↑↓/ホイールスクロール"),
                      (RECT){24, rc.bottom - 36, rc.right - 24, rc.bottom - 6},
                      RX_MUTED, g_font_f2,
                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -4386,134 +4264,8 @@ static LRESULT CALLBACK rx_help_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE:
-        if (g_help_edit)
-            MoveWindow(g_help_edit, 20, 56, LOWORD(lp) - 40,
-                       HIWORD(lp) - 56 - 44, TRUE);
-        return 0;
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLORBTN:
-        return rx_ctlcolor((HDC)wp, (HWND)lp);
-    case WM_KEYDOWN:
-        if (wp == VK_ESCAPE || wp == VK_F4) DestroyWindow(h);
-        return 0;
-    case WM_CLOSE:
-        DestroyWindow(h);
-        return 0;
-    case WM_DESTROY:
-        EnableWindow(g_main, TRUE);
-        SetForegroundWindow(g_main);
-        SetFocus(g_list);
-        g_help = NULL;
-        g_help_edit = NULL;
-        return 0;
-    }
-    return DefWindowProcW(h, m, wp, lp);
-}
-static void rx_help(void) {
-    if (g_help) { SetForegroundWindow(g_help); return; }
-    static int registered = 0;
-    if (!registered) {
-        WNDCLASSW wc = {0};
-        wc.lpfnWndProc = rx_help_proc;
-        wc.hInstance = GetModuleHandleW(NULL);
-        wc.hbrBackground = g_br_bg;
-        wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
-        wc.lpszClassName = L"RetroX68KHelp";
-        RegisterClassW(&wc);
-        registered = 1;
-    }
-    int fx, fy, fw, fh;
-    rx_fit_dialog(920, 668, &fx, &fy, &fw, &fh); /* DOS F2 card 920x668 */
-    g_help = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RetroX68KHelp",
-        rx_tr(L"RetroX68K EMU 說明（F4）", L"RetroX68K EMU Help (F4)", L"RetroX68K EMU ヘルプ（F4）"),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-        fx, fy, fw, fh, g_main, NULL,
-        GetModuleHandleW(NULL), NULL);
-    RECT crc;
-    GetClientRect(g_help, &crc);
-    g_help_edit = CreateWindowExW(0, L"EDIT", rx_help_text(),
-        WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-        20, 56, crc.right - 40, crc.bottom - 100, g_help, NULL, NULL, NULL);
-    SendMessageW(g_help_edit, WM_SETFONT, (WPARAM)g_font_f1, TRUE);
-    SendMessageW(g_help_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(14, 14));
-    rx_subclass_keys(g_help_edit);
-    EnableWindow(g_main, FALSE);
-    ShowWindow(g_help, SW_SHOW);
-    SetFocus(g_help_edit);
-}
-
-/* --- F1 aux window: drag-and-drop import helper ---
-   Modeless on purpose: the main window stays usable while this is
-   open, so the player can drag files straight into the main window
-   (dropping them on this window works too). */
-static HWND g_aux, g_aux_edit;
-static LRESULT CALLBACK rx_aux_child_key_proc(HWND h, UINT m, WPARAM wp,
-                                              LPARAM lp) {
-    WNDPROC orig = (WNDPROC)GetWindowLongPtrW(h, GWLP_USERDATA);
-    if (m == WM_DROPFILES) { rx_handle_drop((HDROP)wp); return 0; }
-    if (m == WM_KEYDOWN && (wp == VK_ESCAPE || wp == VK_F1)) {
-        PostMessageW(GetParent(h), WM_CLOSE, 0, 0);
-        return 0;
-    }
-    return CallWindowProcW(orig, h, m, wp, lp);
-}
-static const wchar_t *rx_aux_text(void) {
-    return rx_tr(
-    L"把舊目錄、zip 或磁碟檔拖進主視窗（拖到這個視窗也可以），就會自動匯入。\r\n\r\n"
-    L"可以拖的東西：\r\n"
-    L"・舊版 RetroX68K 整個目錄\r\n"
-    L"・遊戲 zip，或軟碟映像（.dim/.xdf/.hdm/.d88）、.hdf 硬碟映像\r\n"
-    L"・BIOS、MT-32 ROM、Info 標題／封面、saves 存檔\r\n\r\n"
-    L"匯入時只複製，不會刪掉或搬走你拖進來的原檔；已經有的相同檔案會略過，內容不同的同名檔案不會覆寫。匯入完會自動重新掃描，遊戲馬上出現在清單裡。做了什麼都記在 Aux\\aux-log.txt。\r\n\r\n"
-    L"也可以自己放：遊戲放 GAME\\<代號>\\，BIOS 放 engines\\roms\\x68k\\，MT-32 ROM 放 engines\\roms\\mt32\\，放好後按 F5 重新掃描。",
-    L"Drag an old folder, a zip, or disk files into the main window (this window works too) and they are imported for you.\r\n\r\n"
-    L"You can drop:\r\n"
-    L"- a whole old RetroX68K folder\r\n"
-    L"- a game zip, floppy images (.dim/.xdf/.hdm/.d88), or an .hdf hard-disk image\r\n"
-    L"- BIOS, MT-32 ROMs, Info titles/covers, saves\r\n\r\n"
-    L"Import only copies: your originals are never deleted or moved. Identical files are skipped, and a different file with the same name is never overwritten. The list rescans by itself when import finishes; what was done is logged in Aux\\aux-log.txt.\r\n\r\n"
-    L"You can also place files yourself: games in GAME\\<CODE>\\, BIOS in engines\\roms\\x68k\\, MT-32 ROMs in engines\\roms\\mt32\\, then press F5 to rescan.",
-    L"旧フォルダ、zip、ディスクファイルをメインウィンドウにドラッグすると（このウィンドウでも可）、自動で取り込まれます。\r\n\r\n"
-    L"ドラッグできるもの：\r\n"
-    L"・旧版RetroX68Kフォルダ全体\r\n"
-    L"・ゲームzip、フロッピーイメージ（.dim/.xdf/.hdm/.d88）、.hdfハードディスクイメージ\r\n"
-    L"・BIOS、MT-32 ROM、Infoのタイトル／カバー、saves\r\n\r\n"
-    L"取り込みはコピーのみで、元のファイルは削除も移動もされません。同じファイルはスキップし、同名で内容が違うファイルは上書きしません。完了後は自動で再スキャンされ、ゲームが一覧に現れます。記録は Aux\\aux-log.txt です。\r\n\r\n"
-    L"自分で置くこともできます：ゲームは GAME\\<CODE>\\、BIOSは engines\\roms\\x68k\\、MT-32 ROMは engines\\roms\\mt32\\ へ置いてF5で再スキャン。");
-}
-static LRESULT CALLBACK rx_aux_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    switch (m) {
-    case WM_DROPFILES:
-        rx_handle_drop((HDROP)wp);
-        return 0;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc;
-        GetClientRect(h, &rc);
-        rx_fill(dc, &rc, g_br_bg);
-        RECT header = {0, 0, rc.right, 48};
-        rx_fill(dc, &header, g_br_header);
-        rx_draw_text(dc, rx_tr(L"輔助（F1）：拖入舊目錄／zip／磁碟檔匯入",
-                               L"Import helper (F1): drop an old folder / zip / disk files",
-                               L"取込ヘルプ（F1）：旧フォルダ／zip／ディスクファイルをドラッグ"),
-                     (RECT){24, 6, rc.right - 24, 42}, RX_GOLD,
-                     g_font_f2_title, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                     DT_END_ELLIPSIS);
-        rx_draw_text(dc, rx_tr(L"把檔案拖進主視窗即可匯入；按 Esc / F1 關閉這個視窗",
-                               L"Drop files into the main window to import; Esc / F1 closes this window",
-                               L"メインウィンドウにドラッグで取り込み。Esc / F1でこのウィンドウを閉じる"),
-                     (RECT){24, rc.bottom - 36, rc.right - 24, rc.bottom - 6},
-                     RX_MUTED, g_font_f2,
-                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_SIZE:
-        if (g_aux_edit)
-            MoveWindow(g_aux_edit, 20, 56, LOWORD(lp) - 40,
+        if (g_f1_edit)
+            MoveWindow(g_f1_edit, 20, 56, LOWORD(lp) - 40,
                        HIWORD(lp) - 56 - 44, TRUE);
         return 0;
     case WM_CTLCOLOREDIT:
@@ -4527,52 +4279,48 @@ static LRESULT CALLBACK rx_aux_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
-        g_aux = NULL;
-        g_aux_edit = NULL;
-        if (g_main) SetForegroundWindow(g_main);
-        if (g_list) SetFocus(g_list);
+        EnableWindow(g_main, TRUE);
+        SetForegroundWindow(g_main);
+        SetFocus(g_list);
+        g_f1 = NULL;
+        g_f1_edit = NULL;
         return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
-static void rx_aux(void) {
-    if (g_aux) { SetForegroundWindow(g_aux); return; }
+static void rx_help(void) {
+    if (g_f1) { SetForegroundWindow(g_f1); return; }
     static int registered = 0;
     if (!registered) {
         WNDCLASSW wc = {0};
-        wc.lpfnWndProc = rx_aux_proc;
+        wc.lpfnWndProc = rx_f1_proc;
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hbrBackground = g_br_bg;
         wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
-        wc.lpszClassName = L"RetroX68KAux";
+        wc.lpszClassName = L"RetroX68KF1";
         RegisterClassW(&wc);
         registered = 1;
     }
     int fx, fy, fw, fh;
-    rx_fit_dialog(820, 560, &fx, &fy, &fw, &fh);
-    g_aux = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RetroX68KAux",
-        rx_tr(L"RetroX68K EMU 輔助（F1）", L"RetroX68K EMU Import (F1)",
-              L"RetroX68K EMU 取込（F1）"),
+    rx_fit_dialog(920, 668, &fx, &fy, &fw, &fh); /* DOS F2 card 920x668 */
+    g_f1 = CreateWindowExW(WS_EX_DLGMODALFRAME, L"RetroX68KF1",
+        rx_tr(L"RetroX68K EMU 說明（F1）", L"RetroX68K EMU Help (F1)", L"RetroX68K EMU ヘルプ（F1）"),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
         fx, fy, fw, fh, g_main, NULL,
         GetModuleHandleW(NULL), NULL);
     RECT crc;
-    GetClientRect(g_aux, &crc);
-    g_aux_edit = CreateWindowExW(0, L"EDIT", rx_aux_text(),
+    GetClientRect(g_f1, &crc);
+    g_f1_edit = CreateWindowExW(0, L"EDIT", rx_help_text(),
         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-        20, 56, crc.right - 40, crc.bottom - 100, g_aux, NULL, NULL, NULL);
-    SendMessageW(g_aux_edit, WM_SETFONT, (WPARAM)g_font_f1, TRUE);
-    SendMessageW(g_aux_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+        20, 56, crc.right - 40, crc.bottom - 100, g_f1, NULL, NULL, NULL);
+    SendMessageW(g_f1_edit, WM_SETFONT, (WPARAM)g_font_f1, TRUE);
+    SendMessageW(g_f1_edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(14, 14));
-    WNDPROC orig = (WNDPROC)SetWindowLongPtrW(
-        g_aux_edit, GWLP_WNDPROC, (LONG_PTR)rx_aux_child_key_proc);
-    SetWindowLongPtrW(g_aux_edit, GWLP_USERDATA, (LONG_PTR)orig);
-    DragAcceptFiles(g_aux, TRUE);
-    DragAcceptFiles(g_aux_edit, TRUE);
-    ShowWindow(g_aux, SW_SHOW);
-    SetFocus(g_aux_edit);
+    rx_subclass_keys(g_f1_edit);
+    EnableWindow(g_main, FALSE);
+    ShowWindow(g_f1, SW_SHOW);
+    SetFocus(g_f1_edit);
 }
-
 static void rx_preview(void) {
     int i = rx_sel();
     if (i < 0) return;
@@ -5462,9 +5210,9 @@ static void rx_settings_dialog(void) {
     }
     {
         const wchar_t *lbl_text = rx_tr(
-            L"掛載小窗啟動時顯示（未勾選縮小常駐工作列；需換片時自動跳出）",
-            L"Show mount window at start (unchecked: minimized on taskbar; pops up when a swap is needed)",
-            L"起動時にマウント小窓表示（未チェックはタスクバー常駐。交換時に自動表示）");
+            L"掛載小窗啟動時展開（預設縮小常駐，換片走殼 DISK 頁）",
+            L"Expand mount window at start (default: minimized, swaps use the shell DISK page)",
+            L"起動時にマウント小窓表示（予備。未チェックは常駐、交換はシェルDISKページ）");
         g_f2_mount = CreateWindowW(L"BUTTON", lbl_text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
             24, y, 596, 28, rx_f2_parent(), NULL, NULL, NULL);
@@ -5514,14 +5262,12 @@ static void rx_settings_dialog(void) {
 }
 
 static LRESULT CALLBACK rx_list_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_DROPFILES) { rx_handle_drop((HDROP)wp); return 0; }
     if (m == WM_KEYDOWN) {
         switch (wp) {
         case VK_RETURN: rx_launch(); return 0;
-        case VK_F1: rx_aux(); return 0;
+        case VK_F1: rx_help(); return 0;
         case VK_F2: rx_settings_dialog(); return 0;
         case VK_F3: rx_cycle_language(); return 0;
-        case VK_F4: rx_help(); return 0;
         case VK_F5: rx_rescan(); return 0;
         case VK_ESCAPE: PostMessageW(g_main, WM_CLOSE, 0, 0); return 0;
         }
@@ -5534,9 +5280,8 @@ static LRESULT CALLBACK rx_main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case 101: rx_launch(); break;
-        case 102: rx_aux(); break;
+        case 102: rx_help(); break;
         case 103: rx_settings_dialog(); break;
-        case 107: rx_help(); break;
         case 104: rx_rescan(); break;
         case 105: rx_preview(); break;
         case 106: /* listbox selection */
@@ -5548,14 +5293,10 @@ static LRESULT CALLBACK rx_main_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             break;
         }
         return 0;
-    case WM_DROPFILES:
-        rx_handle_drop((HDROP)wp);
-        return 0;
     case WM_KEYDOWN:
-        if (wp == VK_F1) rx_aux();
+        if (wp == VK_F1) rx_help();
         else if (wp == VK_F2) rx_settings_dialog();
         else if (wp == VK_F3) rx_cycle_language();
-        else if (wp == VK_F4) rx_help();
         else if (wp == VK_F5) rx_rescan();
         else if (wp == VK_ESCAPE) PostMessageW(h, WM_CLOSE, 0, 0);
         return 0;
@@ -5726,33 +5467,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     SendMessageW(g_detail, WM_SETFONT, (WPARAM)g_font_detail, TRUE);
     SendMessageW(g_detail, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(12, 12));
-    g_detail_orig = (WNDPROC)SetWindowLongPtrW(
-        g_detail, GWLP_WNDPROC, (LONG_PTR)rx_detail_proc);
-    /* F1 aux import: dropping an old folder / zip / disk files anywhere
-       on the main window (list, cover and detail included, they cover
-       most of it) runs Aux\aux.py and rescans. The message filter keeps
-       drops working even if this process runs elevated. */
-    DragAcceptFiles(g_main, TRUE);
-    DragAcceptFiles(g_list, TRUE);
-    DragAcceptFiles(g_cover, TRUE);
-    DragAcceptFiles(g_detail, TRUE);
-    ChangeWindowMessageFilterEx(g_main, WM_DROPFILES, MSGFLT_ALLOW, NULL);
-    ChangeWindowMessageFilterEx(g_main, WM_COPYDATA, MSGFLT_ALLOW, NULL);
-    ChangeWindowMessageFilterEx(g_main, 0x0049 /* WM_COPYGLOBALDATA */,
-                                MSGFLT_ALLOW, NULL);
     g_status = CreateWindowW(L"STATIC", L"", WS_CHILD | WS_VISIBLE,
                              24, 756, 640, 28, g_main, NULL, inst, NULL);
     SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
-    {
-        const int btn_ids[6] = {101, 102, 103, 107, 104, 105};
-        for (int i = 0; i < 6; i++) {
-        HWND b = CreateWindowW(L"BUTTON", L"",
+    for (int i = 0; i < 5; i++) {
+        HWND b = CreateWindowW(L"BUTTON", L"", 
                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                       700 + i * 112, 752, 104, 34, g_main,
-                      (HMENU)(LONG_PTR)btn_ids[i], inst, NULL);
+                      (HMENU)(LONG_PTR)(101 + i), inst, NULL);
         SendMessageW(b, WM_SETFONT, (WPARAM)g_font_btn, TRUE);
         g_btns[i] = b;
-        }
     }
     rx_refresh_buttons();
     {
@@ -5764,9 +5488,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show) {
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
     SetFocus(g_list);
-    /* First run / nothing imported yet: open the F1 aux window right
-       away so dragging files in is the obvious next step. */
-    if (!rx_any_game_media()) rx_aux();
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);

@@ -181,6 +181,7 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         boot_warp_last_disk_activity: 0,
         boot_warp_disk_idle_frames: 0,
         boot_warp_suppress_frames: 0,
+        boot_warp_phase: false,
         last_emulation_tick: Instant::now(),
         exit: None,
         media_flushed: false,
@@ -192,9 +193,13 @@ pub(super) fn session_with(machine: FakeMachine) -> Session {
         manual_paused: false,
         auto_paused: false,
         swap_requests: 0,
+        pending_shell_disk: None,
         swap_drive: None,
         swap_reason: "none",
         restart_requested: false,
+        shell_persisted: crate::shell_overlay::ShellPersisted::default(),
+        shell_volume_applied: true,
+        xf1_release_frames: 0,
         config,
     }
 }

@@ -7,6 +7,7 @@ use common::{info, warn};
 
 use super::{Session, SessionExit};
 use crate::{
+    config::LoadAccel,
     host::Host,
     input::KeyboardForwardingState,
     machines::{initialize_machine, sdl_host_date_time_source},
@@ -25,24 +26,56 @@ const FAST_FORWARD_FACTOR: f64 = 8.0;
 /// preventing a large burst after a host stall.
 const FAST_FORWARD_MAX_ELAPSED: Duration = Duration::from_millis(100);
 
-/// Host time one boot-warp step may spend running the guest. The
-/// guest runs as fast as the host allows inside this budget, so a
-/// black loading screen (Dracula: 1-2 minutes) collapses to seconds
-/// while the host loop still presents and polls input.
-const BOOT_WARP_STEP_BUDGET: Duration = Duration::from_millis(14);
+/// How hard warp may run, by load-acceleration mode (RetroX68K F2
+/// three-tier preset, Chang 2026-12-17): the efficiency tier picks
+/// Auto, so Auto is the aggressive pace for low-speed PCs -- a
+/// much larger host-time slice per host frame (the picture is a
+/// black/loading screen, presenting at full rate buys nothing, and
+/// input is still polled between slices), a shorter static-screen
+/// streak before warp starts, and a shorter music-quiet wait before
+/// warp may restart. Boot (high/balanced tiers) keeps the gentle
+/// pace. Stop conditions are identical in both: a picture change,
+/// a MIDI note-on, an idle disk behind a static screen, or a player
+/// key always stops warp, checked every 20 guest-ms inside a slice.
+struct WarpPace {
+    /// Host time one warp step may spend running the guest.
+    step_budget: Duration,
+    /// Guest seconds one warp step runs at most, so a very fast
+    /// host cannot skip past the picture appearing between checks.
+    max_guest_seconds: f64,
+    /// Static frames before a loading screen may warp.
+    static_streak_required: u32,
+    /// Host frames without a MIDI note-on before warp may start.
+    midi_quiet_required: u32,
+}
 
-/// Guest seconds one boot-warp step runs at most, so a very fast
-/// host cannot skip past the picture appearing between checks.
-const BOOT_WARP_MAX_GUEST_SECONDS: f64 = 2.0;
+fn warp_pace(mode: LoadAccel) -> WarpPace {
+    if mode == LoadAccel::Auto {
+        WarpPace {
+            step_budget: Duration::from_millis(48),
+            max_guest_seconds: 4.0,
+            static_streak_required: 6,
+            midi_quiet_required: 90,
+        }
+    } else {
+        WarpPace {
+            step_budget: Duration::from_millis(14),
+            max_guest_seconds: 2.0,
+            static_streak_required: 15,
+            midi_quiet_required: MIDI_QUIET_FRAMES_REQUIRED,
+        }
+    }
+}
 
 /// Guest seconds one static screen may warp while its disk stays
 /// active. A static screen with an idle disk never warps at all,
 /// so this only bounds a very long load behind one picture.
 const STATIC_WARP_BUDGET_SECONDS: f64 = 20.0;
 
-/// Host frames without a MIDI note-on before warp may start
-/// (about three seconds): music playing means the game has
-/// arrived somewhere the player should hear at normal speed.
+/// Host frames without a MIDI note-on before boot warp may start
+/// (about three seconds; Auto warp uses half of this, see
+/// WarpPace): music playing means the game has arrived somewhere
+/// the player should hear at normal speed.
 const MIDI_QUIET_FRAMES_REQUIRED: u32 = 180;
 
 /// Host frames a static screen's disk may be idle before it counts
@@ -58,6 +91,7 @@ const WARP_SUPPRESS_FRAMES: u32 = 180;
 /// with a recently active disk and inside their budget; recent
 /// music or a recent player key press always wins.
 fn warp_wanted(
+    boot_phase: bool,
     black_streak: u32,
     static_streak: u32,
     static_cycles: u64,
@@ -65,14 +99,22 @@ fn warp_wanted(
     midi_quiet_frames: u32,
     disk_idle_frames: u32,
     suppress_frames: u32,
+    pace: &WarpPace,
 ) -> bool {
-    if suppress_frames > 0 || midi_quiet_frames < MIDI_QUIET_FRAMES_REQUIRED {
+    if suppress_frames > 0 || midi_quiet_frames < pace.midi_quiet_required {
         return false;
     }
     if black_streak >= 2 {
         return true;
     }
-    static_streak >= 15
+    // Boot phase (Auto tier, before any music/prompt): the boot
+    // text screen changes constantly, so warp through picture
+    // changes while the disk is recently active. A static screen
+    // whose disk goes idle is a prompt and ends the phase.
+    if boot_phase && disk_idle_frames <= DISK_IDLE_FRAMES_LIMIT {
+        return true;
+    }
+    static_streak >= pace.static_streak_required
         && disk_idle_frames <= DISK_IDLE_FRAMES_LIMIT
         && static_cycles < static_budget
 }
@@ -80,6 +122,12 @@ fn warp_wanted(
 impl Session {
     /// Runs the emulation for one frame and ticks the text extractor.
     pub(crate) fn run_frame(&mut self, host: &mut Host) {
+        // The persisted F11 shell volume reaches the audio engine on
+        // the first frame (the host is built before the session).
+        if !self.shell_volume_applied {
+            self.apply_shell_volume(host);
+        }
+        self.tick_xf1_release();
         self.run_emulation(host);
         self.machine.tick_text_extractor();
     }
@@ -166,6 +214,7 @@ impl Session {
         self.boot_warp_midi_quiet_frames = u32::MAX / 2;
         self.boot_warp_disk_idle_frames = 0;
         self.boot_warp_suppress_frames = 0;
+        self.boot_warp_phase = self.config.load_accel == crate::config::LoadAccel::Auto;
         self.boot_warp_deadline = Instant::now()
             + Duration::from_secs(
                 if self.config.load_accel == crate::config::LoadAccel::Auto {
@@ -343,14 +392,14 @@ impl Session {
         let (width, height) = self.machine.display_dimensions();
         let frame = self.machine.display_framebuffer();
         let pixels = (width as usize).saturating_mul(height as usize);
-        let mut sig = 0xcbf29ce484222325u64;
+        let mut sig = 0xCBF29CE484222325u64;
         let mut i = 0usize;
         while i < pixels && i * 4 + 2 < frame.len() {
             let v = u64::from(frame[i * 4])
                 | u64::from(frame[i * 4 + 1]) << 8
                 | u64::from(frame[i * 4 + 2]) << 16;
             sig ^= v;
-            sig = sig.wrapping_mul(0x100000001b3);
+            sig = sig.wrapping_mul(0x100000001B3);
             i += 16;
         }
         sig
@@ -371,13 +420,13 @@ impl Session {
         // keeps warp from starting over a title theme.
         if self.machine.take_midi_note_on() {
             self.boot_warp_midi_quiet_frames = 0;
+            self.boot_warp_phase = false;
             if self.boot_warping {
                 self.stop_boot_warp(host);
                 return false;
             }
         } else {
-            self.boot_warp_midi_quiet_frames =
-                self.boot_warp_midi_quiet_frames.saturating_add(1);
+            self.boot_warp_midi_quiet_frames = self.boot_warp_midi_quiet_frames.saturating_add(1);
         }
         // Disk activity tells loading from waiting.
         let activity = self.machine.disk_activity_count();
@@ -385,8 +434,7 @@ impl Session {
             self.boot_warp_last_disk_activity = activity;
             self.boot_warp_disk_idle_frames = 0;
         } else {
-            self.boot_warp_disk_idle_frames =
-                self.boot_warp_disk_idle_frames.saturating_add(1);
+            self.boot_warp_disk_idle_frames = self.boot_warp_disk_idle_frames.saturating_add(1);
         }
         self.boot_warp_suppress_frames = self.boot_warp_suppress_frames.saturating_sub(1);
 
@@ -405,7 +453,7 @@ impl Session {
             self.boot_warp_frame_sig = sig;
             self.boot_warp_static_streak = 0;
             self.boot_warp_static_cycles = 0;
-            if self.boot_warping && !black {
+            if self.boot_warping && !black && !self.boot_warp_phase {
                 // The picture changed: a title, a selection screen
                 // or new loading text. Stop and let it be seen; a
                 // still-loading screen re-warps once it is static
@@ -414,7 +462,18 @@ impl Session {
                 return false;
             }
         }
+        if self.boot_warp_phase
+            && !black
+            && self.boot_warp_static_streak >= 6
+            && self.boot_warp_disk_idle_frames > DISK_IDLE_FRAMES_LIMIT
+        {
+            // Static screen, idle disk: a prompt (music selection,
+            // title waiting for a key). Boot phase is over.
+            self.boot_warp_phase = false;
+        }
+        let pace = warp_pace(self.config.load_accel);
         let want_warp = warp_wanted(
+            self.boot_warp_phase,
             self.boot_warp_black_streak,
             self.boot_warp_static_streak,
             self.boot_warp_static_cycles,
@@ -422,6 +481,7 @@ impl Session {
             self.boot_warp_midi_quiet_frames,
             self.boot_warp_disk_idle_frames,
             self.boot_warp_suppress_frames,
+            &pace,
         );
         if !self.boot_warping && want_warp {
             self.boot_warping = true;
@@ -437,11 +497,10 @@ impl Session {
             return false;
         }
         let before = self.boot_warp_static_cycles;
-        let stopped_early = self.run_boot_warp_step(host, black);
+        let stopped_early = self.run_boot_warp_step(host, black, &pace);
         if !black {
-            // run_boot_warp_step caps at BOOT_WARP_MAX_GUEST_SECONDS.
-            self.boot_warp_static_cycles = before
-                + (self.cpu_hz * BOOT_WARP_MAX_GUEST_SECONDS) as u64;
+            // run_boot_warp_step caps at pace.max_guest_seconds.
+            self.boot_warp_static_cycles = before + (self.cpu_hz * pace.max_guest_seconds) as u64;
         }
         if stopped_early {
             self.stop_boot_warp(host);
@@ -466,6 +525,7 @@ impl Session {
     /// The player pressed a key (or pad button) during warp: stop
     /// and do not fight them for a few seconds.
     pub(super) fn note_user_input_during_warp(&mut self, host: &mut Host) {
+        self.boot_warp_phase = false;
         if self.boot_warping {
             self.stop_boot_warp(host);
             self.boot_warp_suppress_frames = WARP_SUPPRESS_FRAMES;
@@ -476,20 +536,25 @@ impl Session {
     /// whether warp must stop now: a picture appeared, the frame
     /// changed, music started, or (on a static screen) the disk
     /// went idle, which means the guest is waiting for input.
-    fn run_boot_warp_step(&mut self, host: &mut Host, black_at_start: bool) -> bool {
+    fn run_boot_warp_step(
+        &mut self,
+        host: &mut Host,
+        black_at_start: bool,
+        pace: &WarpPace,
+    ) -> bool {
         let chunk_cycles =
             (audio_engine::STEP_FRAMES as f64 * self.cpu_hz / SAMPLE_RATE).round() as u64;
         if chunk_cycles == 0 {
             return false;
         }
-        let max_cycles = (self.cpu_hz * BOOT_WARP_MAX_GUEST_SECONDS) as u64;
+        let max_cycles = (self.cpu_hz * pace.max_guest_seconds) as u64;
         let start = Instant::now();
         let start_sig = self.frame_signature();
         let mut last_activity = self.machine.disk_activity_count();
         let mut idle_cycles = 0u64;
         let mut ran = 0u64;
         let mut chunks = 0u32;
-        while ran < max_cycles && start.elapsed() < BOOT_WARP_STEP_BUDGET {
+        while ran < max_cycles && start.elapsed() < pace.step_budget {
             self.machine.run_for(chunk_cycles);
             host.audio_engine.discard_samples(self.machine.as_mut());
             ran += chunk_cycles;
@@ -514,7 +579,7 @@ impl Session {
                 self.boot_warp_picture_streak = 2;
                 return true;
             }
-            if !black && self.frame_signature() != start_sig {
+            if !black && !self.boot_warp_phase && self.frame_signature() != start_sig {
                 return true;
             }
             if !black_at_start {
@@ -562,36 +627,119 @@ impl Session {
 
 #[cfg(test)]
 mod warp_tests {
-    use super::warp_wanted;
+    use super::{warp_pace, warp_wanted};
+    use crate::config::LoadAccel;
 
     const BUDGET: u64 = 200_000_000;
     const QUIET: u32 = 10_000;
 
+    fn boot() -> super::WarpPace {
+        warp_pace(LoadAccel::Boot)
+    }
+
+    #[test]
+    fn auto_warp_pace_is_the_aggressive_efficiency_tier() {
+        let auto = warp_pace(LoadAccel::Auto);
+        let boot = boot();
+        // Bigger host slice, sooner start: fastest boot on slow PCs.
+        assert!(auto.step_budget > boot.step_budget);
+        assert!(auto.max_guest_seconds > boot.max_guest_seconds);
+        assert!(auto.static_streak_required < boot.static_streak_required);
+        assert!(auto.midi_quiet_required < boot.midi_quiet_required);
+        // A static loading screen warps sooner under Auto...
+        assert!(warp_wanted(false, 0, 6, 0, BUDGET, QUIET, 0, 0, &auto));
+        assert!(!warp_wanted(false, 0, 6, 0, BUDGET, QUIET, 0, 0, &boot));
+        // ...but the stop conditions are identical: idle disk
+        // (waiting for a key), recent music and player input win.
+        assert!(!warp_wanted(
+            false, 0, 10_000, 0, BUDGET, QUIET, 31, 0, &auto
+        ));
+        assert!(!warp_wanted(false, 100, 100, 0, BUDGET, 89, 0, 0, &auto));
+        assert!(warp_wanted(false, 100, 0, 0, BUDGET, 90, 0, 0, &auto));
+        assert!(!warp_wanted(false, 100, 100, 0, BUDGET, QUIET, 0, 1, &auto));
+    }
+
+    #[test]
+    fn boot_phase_warps_through_changing_text_screen() {
+        let auto = warp_pace(LoadAccel::Auto);
+        // Changing non-black boot text, disk recently active: warp.
+        assert!(warp_wanted(true, 0, 0, 0, BUDGET, QUIET, 0, 0, &auto));
+        assert!(warp_wanted(true, 0, 0, 0, BUDGET, QUIET, 30, 0, &auto));
+        // Disk idle behind the screen: prompt, no warp.
+        assert!(!warp_wanted(true, 0, 0, 0, BUDGET, QUIET, 31, 0, &auto));
+        // Recent music / player key still win in boot phase.
+        assert!(!warp_wanted(true, 0, 0, 0, BUDGET, 89, 0, 0, &auto));
+        assert!(!warp_wanted(true, 0, 0, 0, BUDGET, QUIET, 0, 1, &auto));
+    }
+
     #[test]
     fn black_boot_screen_warps() {
-        assert!(warp_wanted(2, 0, 0, BUDGET, QUIET, 10_000, 0));
-        assert!(!warp_wanted(1, 0, 0, BUDGET, QUIET, 0, 0), "hysteresis");
+        assert!(warp_wanted(
+            false,
+            2,
+            0,
+            0,
+            BUDGET,
+            QUIET,
+            10_000,
+            0,
+            &boot()
+        ));
+        assert!(
+            !warp_wanted(false, 1, 0, 0, BUDGET, QUIET, 0, 0, &boot()),
+            "hysteresis"
+        );
     }
 
     #[test]
     fn static_loading_text_warps_only_while_the_disk_is_active() {
         // Human68k driver text, disk busy: warp.
-        assert!(warp_wanted(0, 15, 0, BUDGET, QUIET, 0, 0));
+        assert!(warp_wanted(false, 0, 15, 0, BUDGET, QUIET, 0, 0, &boot()));
         // The same static text with an idle disk is a prompt
         // waiting for a key (music selection): never warp, however
         // long it sits there.
-        assert!(!warp_wanted(0, 10_000, 0, BUDGET, QUIET, 31, 0));
+        assert!(!warp_wanted(
+            false,
+            0,
+            10_000,
+            0,
+            BUDGET,
+            QUIET,
+            31,
+            0,
+            &boot()
+        ));
         // Budget spent behind one picture: stop.
-        assert!(!warp_wanted(0, 15, BUDGET, BUDGET, QUIET, 0, 0));
+        assert!(!warp_wanted(
+            false,
+            0,
+            15,
+            BUDGET,
+            BUDGET,
+            QUIET,
+            0,
+            0,
+            &boot()
+        ));
     }
 
     #[test]
     fn music_and_player_input_always_stop_warp() {
         // A note-on just played: no warp even on a black screen.
-        assert!(!warp_wanted(100, 100, 0, BUDGET, 0, 0, 0));
-        assert!(!warp_wanted(100, 100, 0, BUDGET, 179, 0, 0));
-        assert!(warp_wanted(100, 0, 0, BUDGET, 180, 0, 0));
+        assert!(!warp_wanted(false, 100, 100, 0, BUDGET, 0, 0, 0, &boot()));
+        assert!(!warp_wanted(false, 100, 100, 0, BUDGET, 179, 0, 0, &boot()));
+        assert!(warp_wanted(false, 100, 0, 0, BUDGET, 180, 0, 0, &boot()));
         // The player pressed a key during warp: suppressed.
-        assert!(!warp_wanted(100, 100, 0, BUDGET, QUIET, 0, 1));
+        assert!(!warp_wanted(
+            false,
+            100,
+            100,
+            0,
+            BUDGET,
+            QUIET,
+            0,
+            1,
+            &boot()
+        ));
     }
 }

@@ -14,6 +14,19 @@ use crate::{
     },
 };
 
+/// Where a needed disk swap shows itself. The F11 shell DISK page
+/// is the surface; the side-bar panel and the launcher window are
+/// only for when the GUI cannot draw the shell at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SwapSurface {
+    /// The F11 shell opens on its DISK page.
+    Shell,
+    /// The right side-bar panel (GUI unavailable, bar wide enough).
+    Panel,
+    /// The launcher's small window over IPC (GUI unavailable, no bar).
+    Launcher,
+}
+
 impl Session {
     /// Writes the floppy disks back and ejects the floppy of `drive`.
     pub(super) fn eject_floppy(&mut self, drive: usize) {
@@ -269,10 +282,7 @@ impl Session {
             _ => &mut self.fdd2_entries,
         };
         let at = index.min(entries.len());
-        entries.insert(
-            at,
-            crate::media_dialog::ImageEntry::new(path.to_path_buf()),
-        );
+        entries.insert(at, crate::media_dialog::ImageEntry::new(path.to_path_buf()));
         let shift = |value: &mut Option<usize>| {
             if value.is_some_and(|loaded| loaded >= at) {
                 *value = value.map(|loaded| loaded + 1);
@@ -403,8 +413,13 @@ impl Session {
             // CD/HDD are not window operations: no SCSI/CD/local
             // directory surface over IPC. An HDD image is changed by
             // stopping the game and swapping the file.
-            ("mount", "cd") | ("eject", "cd") | ("mount", "hdd1") | ("mount", "hdd2")
-            | ("eject", "hdd1") | ("eject", "hdd2") | ("next", "cd") => {
+            ("mount", "cd")
+            | ("eject", "cd")
+            | ("mount", "hdd1")
+            | ("mount", "hdd2")
+            | ("eject", "hdd1")
+            | ("eject", "hdd2")
+            | ("next", "cd") => {
                 format!("err unsupported: {verb} {slot}")
             }
             _ => format!("err unknown-command: {line}"),
@@ -494,6 +509,8 @@ impl Session {
             Ok(()) => {
                 self.mount_bezel.highlight = None;
                 self.mount_bezel.dirty = true;
+                self.swap_drive = None;
+                self.swap_reason = "none";
                 self.resume_auto();
                 true
             }
@@ -505,8 +522,8 @@ impl Session {
     }
 
     /// Legacy direct-swap hotkey path (no longer taught in help:
-    /// window operations need no Ctrl, the swap window pops up by
-    /// itself). CD has no next-disc operation any more.
+    /// the F11 shell DISK page swaps, and it opens by itself when
+    /// the guest waits). CD has no next-disc operation any more.
     pub(super) fn media_hotkey(&mut self, drive: Drive, host: &mut Host) {
         let _ = host;
         if matches!(self.overlay, Some(SessionOverlay::Media(_))) {
@@ -527,24 +544,33 @@ impl Session {
     /// Polls the machine's disk-swap detector once per frame (the
     /// shell calls this after `run_frame`, before `poll_ipc`, so the
     /// status snapshot already carries the auto-pop). When the guest
-    /// is waiting for another disk, the swap surface pops up by
-    /// itself and the game auto-pauses.
-    pub(crate) fn poll_floppy_attention(&mut self, host: &Host) {
+    /// is waiting for another disk, the F11 shell opens by itself
+    /// on its DISK page and the game auto-pauses; no second window.
+    pub(crate) fn poll_floppy_attention(&mut self, host: &mut Host) {
+        // The shell DISK page is the swap surface. Only when the
+        // GUI cannot draw it (font failed to load) does the old
+        // surface return: the right side-bar panel when there is
+        // one, else the launcher's small window over IPC.
+        let surface = if host.gui_available() {
+            SwapSurface::Shell
+        } else if self.mount_panel_available(host) {
+            SwapSurface::Panel
+        } else {
+            SwapSurface::Launcher
+        };
         while let Some(attention) = self.machine.take_floppy_attention() {
-            let panel = self.mount_panel_available(host);
-            self.handle_floppy_attention(attention, panel, Some(host));
+            self.handle_floppy_attention(attention, surface);
+        }
+        if surface == SwapSurface::Panel && self.mount_bezel.visible {
+            self.suspend_mouse_capture_for_bezel(host);
+        }
+        if let Some(drive) = self.pending_shell_disk.take() {
+            self.open_shell_disk(drive, host);
         }
     }
 
-    /// One detector event. `panel_available` is whether the right
-    /// side bar can hold the in-engine panel; without it the
-    /// launcher's small window is called through the IPC counters.
-    fn handle_floppy_attention(
-        &mut self,
-        attention: FloppyAttention,
-        panel_available: bool,
-        host: Option<&Host>,
-    ) {
+    /// One detector event, shown on `surface`.
+    fn handle_floppy_attention(&mut self, attention: FloppyAttention, surface: SwapSurface) {
         let drive = attention.drive;
         if drive > 1 {
             return;
@@ -578,7 +604,6 @@ impl Session {
         if self.floppy_index(drive).is_none() && Some(next) == self.fdd_last_index[drive] {
             return;
         }
-        self.swap_requests += 1;
         self.swap_drive = Some(drive);
         self.swap_reason = match attention.reason {
             FloppyAttentionReason::GuestEject => "eject",
@@ -588,28 +613,42 @@ impl Session {
         // Auto-pause, unless the player already paused manually
         // (that pause stays manual and is never auto-resumed).
         self.set_auto_paused(true);
-        if panel_available {
-            self.mount_bezel.visible = true;
-            self.mount_bezel.minimized = false;
-            self.mount_bezel.highlight = Some(drive);
-            self.mount_bezel.stop_armed = false;
-            self.mount_bezel.dirty = true;
-            if let Some(host) = host {
-                self.suspend_mouse_capture_for_bezel(host);
+        match surface {
+            SwapSurface::Shell => {
+                // The F11 shell DISK page opens in
+                // `poll_floppy_attention`, which owns the host.
+                // Neither the side-bar panel nor the launcher
+                // window is called, so no second window pops up:
+                // the IPC swap/show counters stay put.
+                self.pending_shell_disk = Some(drive);
             }
-        } else {
-            self.mount_show_requests += 1;
+            SwapSurface::Panel => {
+                self.swap_requests += 1;
+                self.mount_bezel.visible = true;
+                self.mount_bezel.minimized = false;
+                self.mount_bezel.highlight = Some(drive);
+                self.mount_bezel.stop_armed = false;
+                self.mount_bezel.dirty = true;
+            }
+            SwapSurface::Launcher => {
+                self.swap_requests += 1;
+                self.mount_show_requests += 1;
+            }
         }
         info!(
-            "FD{} needs the next disk ({}): swap window shown{}",
+            "FD{} needs the next disk ({}): swap surface shown{}",
             drive + 1,
             self.swap_reason,
-            if self.auto_paused { ", auto-paused" } else { "" }
+            if self.auto_paused {
+                ", auto-paused"
+            } else {
+                ""
+            }
         );
     }
 
     /// Opens the media dialog over `drives` on the tab `tab`.
-    /// Legacy surface: disk swaps pop up by themselves now, so
+    /// Legacy surface: the F11 shell DISK page swaps now, so
     /// nothing opens this in the RetroX68K flow.
     #[allow(dead_code)]
     fn open_media_dialog(&mut self, drives: Drives, tab: usize, host: &mut Host) {
@@ -693,6 +732,7 @@ mod tests {
 
     use super::super::SessionExit;
     use super::super::test_support::{CallLog, fake_machine, session_with};
+    use super::SwapSurface;
     use crate::media_dialog::{Drive, ImageEntry, MediaChoice};
 
     /// A session with two images for each floppy drive and the CD-ROM that records into `log`.
@@ -956,11 +996,15 @@ mod tests {
         session.fdd1_index = Some(0);
         session.fdd_last_index[0] = Some(0);
         assert!(
-            session.execute_ipc("next fd1").starts_with("err no-next-disk"),
+            session
+                .execute_ipc("next fd1")
+                .starts_with("err no-next-disk"),
             "the only disk is already in"
         );
         assert!(
-            session.execute_ipc("next fd2").starts_with("err no-next-disk"),
+            session
+                .execute_ipc("next fd2")
+                .starts_with("err no-next-disk"),
             "the only disk is in FD1"
         );
     }
@@ -1009,8 +1053,7 @@ mod tests {
                 drive: 0,
                 reason: FloppyAttentionReason::GuestEject,
             },
-            false,
-            None,
+            SwapSurface::Launcher,
         );
         assert_eq!(session.fdd1_index, None, "guest eject synced");
         assert_eq!(session.fdd_last_index[0], Some(0));
@@ -1020,7 +1063,10 @@ mod tests {
         assert_eq!(session.mount_show_requests, 1, "launcher window called");
         assert!(session.auto_paused() && session.host_paused());
         let status = session.execute_ipc("status");
-        assert!(status.contains("\tswap\t1\tswapdrive\t0\tswapreason\teject\tautopaused\t1"), "{status}");
+        assert!(
+            status.contains("\tswap\t1\tswapdrive\t0\tswapreason\teject\tautopaused\t1"),
+            "{status}"
+        );
         assert!(status.contains("\tfd1next\tDisk3.dim\t"), "{status}");
         // Next inserts Disk3 and resumes automatically.
         assert_eq!(session.execute_ipc("next fd1"), "ok next fd1");
@@ -1043,8 +1089,7 @@ mod tests {
                 drive: 1,
                 reason: FloppyAttentionReason::MissingAddressMark,
             },
-            true,
-            None,
+            SwapSurface::Panel,
         );
         assert!(session.mount_bezel.visible && !session.mount_bezel.minimized);
         assert_eq!(session.mount_bezel.highlight, Some(1));
@@ -1060,8 +1105,7 @@ mod tests {
                 drive: 0,
                 reason: FloppyAttentionReason::NotReady,
             },
-            false,
-            None,
+            SwapSurface::Launcher,
         );
         assert_eq!(session.swap_requests, 1);
         assert!(!session.auto_paused(), "manual pause is not converted");
@@ -1076,8 +1120,7 @@ mod tests {
                 drive: 0,
                 reason: FloppyAttentionReason::GuestEject,
             },
-            false,
-            None,
+            SwapSurface::Launcher,
         );
         assert_eq!(session.fdd1_index, None, "eject synced during warp");
         assert_eq!(session.swap_requests, 0, "no pop during warp");
@@ -1094,8 +1137,7 @@ mod tests {
                 drive: 0,
                 reason: FloppyAttentionReason::GuestEject,
             },
-            false,
-            None,
+            SwapSurface::Launcher,
         );
         assert_eq!(session.swap_requests, 0, "no unmounted next disk");
         assert!(!session.host_paused());
@@ -1113,5 +1155,43 @@ mod tests {
         assert!(session.apply_media_status(Status::Done(choice)));
         assert_eq!(*log.borrow(), ["eject cdrom"]);
         assert_eq!(session.cdrom_index, None);
+    }
+
+    /// Verifies the shell path of an auto-pop: the DISK page is
+    /// asked to open for the waiting drive, the game auto-pauses,
+    /// and neither IPC counter moves, so the launcher window and
+    /// the side-bar panel stay down (no second window). A
+    /// successful next then clears the prompt and resumes.
+    #[test]
+    fn attention_shell_surface_opens_disk_page_without_second_window() {
+        use common::{FloppyAttention, FloppyAttentionReason};
+        let log = CallLog::default();
+        let mut session = session_with_shared_list(&log);
+        session.handle_floppy_attention(
+            FloppyAttention {
+                drive: 0,
+                reason: FloppyAttentionReason::GuestEject,
+            },
+            SwapSurface::Shell,
+        );
+        assert_eq!(session.pending_shell_disk, Some(0));
+        assert_eq!(session.swap_requests, 0, "launcher window not called");
+        assert_eq!(session.mount_show_requests, 0, "launcher window not called");
+        assert!(!session.mount_bezel.visible, "side-bar panel stays down");
+        assert_eq!(session.swap_drive, Some(0));
+        assert!(session.auto_paused() && session.host_paused());
+        // The DISK page state the shell would show: FD1 empty,
+        // Disk3 next (Disk2 sits in FD2).
+        let disks = session.shell_disks();
+        assert_eq!(disks.drives[0].current, None);
+        assert_eq!(disks.drives[0].next.as_deref(), Some("Disk3.dim"));
+        assert_eq!(disks.drives[0].total, 3);
+        assert_eq!(disks.drives[1].current.as_deref(), Some("Disk2.dim"));
+        // Next Disk from the shell inserts it, clears the prompt
+        // and resumes the game.
+        assert!(session.next_removable(0));
+        assert_eq!(session.fdd1_index, Some(2));
+        assert_eq!(session.swap_drive, None);
+        assert!(!session.auto_paused() && !session.host_paused());
     }
 }

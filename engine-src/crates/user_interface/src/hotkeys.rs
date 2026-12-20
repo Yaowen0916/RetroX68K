@@ -66,17 +66,16 @@ pub(crate) enum Hotkey {
     CompositePhase,
     /// Selects the next line doubling mode: auto, on and off.
     LineDoubling,
-    /// Legacy direct next-disk swap. Window operations need no
-    /// Ctrl any more (the swap window pops up by itself), so this
-    /// is not listed in help; it still works when pressed.
+    /// Legacy direct next-disk swap. The F11 shell DISK page swaps
+    /// now and opens by itself when needed, so this is not listed
+    /// in help; it still works when pressed.
     Media(Drive),
     /// Captures the quick save.
     QuickSave,
     /// Restores the quick save.
     QuickLoad,
-    /// Legacy mount-panel toggle. The panel pops up by itself when
-    /// a disk swap is needed and minimizes from its top-right
-    /// button, so this is not listed in help.
+    /// Legacy mount-panel toggle. The F11 shell DISK page is the
+    /// swap surface now, so this is not listed in help.
     MountWindow,
 }
 
@@ -279,8 +278,8 @@ mod tests {
         ] {
             assert!(!hotkeys.contains(&missing), "{missing:?}");
         }
-        // Media/mount keys are never taught: the swap window pops
-        // up by itself, no Ctrl needed.
+        // Media/mount keys are never taught: the F11 shell DISK
+        // page opens by itself when a swap is needed.
         for absent in [
             Hotkey::Media(Drive::Floppy(0)),
             Hotkey::Media(Drive::CdRom),

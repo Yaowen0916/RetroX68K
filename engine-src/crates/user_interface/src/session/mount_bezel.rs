@@ -1,13 +1,14 @@
 //! The disk-swap panel in the right fullscreen side bar (RetroX68K,
 //! Chang 2026-12-15).
 //!
-//! Window operations need no Ctrl key: when the guest is waiting
-//! for another disk (software eject, empty-slot retries, or the
-//! wrong disk), the panel pops up by itself in the right side bar
-//! beside the centered 4:3 picture and the game auto-pauses; the
-//! player clicks "next disk" and play resumes. Without a wide
-//! enough side bar the launcher's small window pops up instead,
-//! driven by the IPC swap counters.
+//! Since 2026-12-20 the disk state lives inside the F11 shell
+//! (DISK page) and a needed swap opens that page by itself, so no
+//! second window pops up. This panel is the fallback for when the
+//! GUI cannot draw the shell at all: it shows in the right side
+//! bar beside the centered 4:3 picture, and without a wide enough
+//! side bar the launcher's small window pops up instead, driven by
+//! the IPC swap counters. It can also still be toggled by its
+//! legacy hotkey.
 //!
 //! The panel is deliberately small: FD1 and FD2 rows (position in
 //! the shared list, current disk, next disk, next/eject buttons),
@@ -333,9 +334,7 @@ impl Session {
     /// emulation. While a modal overlay is open the overlay owns
     /// the scene, so the panel does not draw.
     pub(crate) fn update_mount_bezel(&mut self, host: &mut Host) {
-        if self.overlay.is_some()
-            || (!self.mount_bezel.visible && !self.mount_bezel.minimized)
-        {
+        if self.overlay.is_some() || (!self.mount_bezel.visible && !self.mount_bezel.minimized) {
             return;
         }
         if host.gui.is_none() {
@@ -430,9 +429,10 @@ impl Session {
         }
     }
 
-    /// Whether the right side bar can hold the panel at all. An
-    /// auto-pop shows the panel when this holds, and calls the
-    /// launcher window through IPC when it does not.
+    /// Whether the right side bar can hold the panel at all. A
+    /// fallback auto-pop (GUI unavailable) shows the panel when
+    /// this holds, and calls the launcher window through IPC when
+    /// it does not.
     pub(super) fn mount_panel_available(&self, host: &Host) -> bool {
         if host.gui.is_none() {
             return false;
@@ -443,13 +443,12 @@ impl Session {
 
     /// Whether the panel is shown and can draw in the right bar.
     pub(crate) fn mount_bezel_shown(&self, host: &Host) -> bool {
-        (self.mount_bezel.visible || self.mount_bezel.minimized)
-            && self.mount_panel_available(host)
+        (self.mount_bezel.visible || self.mount_bezel.minimized) && self.mount_panel_available(host)
     }
 
-    /// Legacy toggle (no longer taught: the panel pops up by itself
-    /// and minimizes from its top-right button). Without a side bar
-    /// the launcher window is called through the IPC show counter.
+    /// Legacy toggle (no longer taught: the F11 shell DISK page is
+    /// the swap surface). Without a side bar the launcher window
+    /// is called through the IPC show counter.
     pub(super) fn toggle_mount_bezel(&mut self, host: &mut Host) {
         if self.mount_bezel.visible {
             self.minimize_mount_bezel(host);
@@ -548,8 +547,10 @@ impl Session {
             let highlighted = self.mount_bezel.highlight == Some(drive);
             context.rect(
                 card,
-                &RectStyle::filled(CARD_FILL, theme.panel_radius)
-                    .with_stroke(if highlighted { 2.0 } else { 1.0 }, if highlighted { GOLD } else { CARD_EDGE }),
+                &RectStyle::filled(CARD_FILL, theme.panel_radius).with_stroke(
+                    if highlighted { 2.0 } else { 1.0 },
+                    if highlighted { GOLD } else { CARD_EDGE },
+                ),
             );
             if info.mounted {
                 context.fill(
@@ -573,11 +574,9 @@ impl Session {
             // Middle truncation keeps the extension visible.
             context.text_in(
                 Rect::new(text_x, card.y + 36.0, text_w, 20.0),
-                &theme.small().with_color(if info.mounted {
-                    TEXT
-                } else {
-                    TEXT_DISABLED
-                }),
+                &theme
+                    .small()
+                    .with_color(if info.mounted { TEXT } else { TEXT_DISABLED }),
                 &info.name,
                 Align::Start,
                 Truncation::Middle,
@@ -630,9 +629,7 @@ impl Session {
                 MountButton::Next(drive) => {
                     ("下一片 Next".to_owned(), slots[drive].can_next, false)
                 }
-                MountButton::Eject(drive) => {
-                    ("退片 Eject".to_owned(), slots[drive].mounted, false)
-                }
+                MountButton::Eject(drive) => ("退片 Eject".to_owned(), slots[drive].mounted, false),
                 MountButton::Stop => (
                     if self.mount_bezel.stop_armed {
                         "再按一次確認停機".to_owned()

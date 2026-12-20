@@ -342,8 +342,8 @@ impl Shell {
             self.busy_duration += busy_start.elapsed();
 
             // Disk-swap detector: a guest waiting for another disk
-            // pops the swap surface up and auto-pauses, before the
-            // IPC status snapshot below reports it.
+            // opens the F11 shell DISK page and auto-pauses, before
+            // the IPC status snapshot below reports it.
             session.guarded(|session| session.poll_floppy_attention(host));
             // Mount-window IPC commands execute here, on the session
             // loop between frames; the socket threads only queue them.
