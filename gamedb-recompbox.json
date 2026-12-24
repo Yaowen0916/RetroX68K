@@ -1,0 +1,111 @@
+{
+  "box": "RecompBOX",
+  "route": "recomp",
+  "games": [
+    {
+      "code": "TMIX",
+      "name": "突擊美少女",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "RUSTY",
+      "name": "Rusty",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "KOUKAI2",
+      "name": "大航海時代2",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "KOUKAI1",
+      "name": "大航海時代1",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "PM2",
+      "name": "美少女夢工場2",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "PD2D",
+      "name": "POWER DoLLS 2 DASH",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "TAIKOU2",
+      "name": "太閤立志傳2",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "TEK",
+      "name": "提督之決斷",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "LIBERTY",
+      "name": "獨立戰爭",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "BANDIT",
+      "name": "水滸傳・天命之誓",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "KHAN",
+      "name": "成吉思汗",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "SAN",
+      "name": "三國志 Ver.2",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "MACROSS",
+      "name": "超時空要塞",
+      "platform": "pc98",
+      "route": "recomp",
+      "status": "full-flow-unverified"
+    },
+    {
+      "code": "BBOBBLE",
+      "name": "Bubble Bobble",
+      "platform": "x68k",
+      "route": "recomp",
+      "status": "playable-2p-verified"
+    },
+    {
+      "code": "LOTUS3",
+      "name": "Lotus III",
+      "platform": "dos",
+      "route": "recomp",
+      "status": "menu-mt32-ok-driving-unfinished"
+    }
+  ]
+}
